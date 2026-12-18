@@ -122,7 +122,7 @@ defaults:
     repval_loss: True
     repval_grad: True
     report: True
-    report_openloop: False
+    report_openloop: True
     report_gradnorms: False
 
 size1m: &size1m

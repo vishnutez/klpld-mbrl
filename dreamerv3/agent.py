@@ -416,7 +416,7 @@ class Agent(embodied.jax.Agent):
     # Train metrics
     _, (new_carry, entries, outs, mets) = self.loss(
         carry, obs, prevact, training=False)
-    mets.update(mets)
+    metrics.update(mets)
 
     # Grad norms
     if self.config.report_gradnorms:
@@ -432,9 +432,9 @@ class Agent(embodied.jax.Agent):
     # Open loop. The rollout below is the expensive part of report(): an
     # observe over the first half, an imagine over the second, and two decoder
     # passes. It feeds both the open-loop metrics and the video summaries, so
-    # it is skipped only when neither is wanted. report_openloop defaults to
-    # False for training, where these metrics are not consumed; the analysis
-    # scripts that call report() directly turn it back on.
+    # it is skipped only when neither is wanted. report_openloop is on by
+    # default (held-out model error at every eval, about one extra forward pass;
+    # set agent.report_openloop=False to skip it).
     openloop = self.config.get('report_openloop', True)
     if not (openloop or self.dec.imgkeys):
       carry = (*new_carry, {k: data[k][:, -1] for k in self.act_space})
