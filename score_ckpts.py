@@ -40,10 +40,11 @@ from dreamerv3 import main as dmain  # noqa: E402
 CKPT = re.compile(r'step_(\d+)_(step|final)$')
 
 
-def discover(runs_root):
-  """[(run_name, arm, seed, logdir, [(agent_step, ckpt_dir), ...])], one entry per run."""
+def discover(runs_root, task=None):
+  """[(run_name, arm, seed, logdir, [(agent_step, ckpt_dir), ...])], one entry per run.
+  With task, only runs of that task (one replay cannot mix observation spaces)."""
   out = []
-  for run in sorted(pathlib.Path(runs_root).glob('*__*__s*')):
+  for run in sorted(pathlib.Path(runs_root).glob(f'{task}__*__s*' if task else '*__*__s*')):
     logdirs = sorted(run.glob('logdir/*/ckpt'))
     if not logdirs:
       continue
@@ -82,7 +83,7 @@ def load(agent, ckpt):
 
 
 def collect(args):
-  runs = discover(args.runs)
+  runs = discover(args.runs, args.task)
   out = pathlib.Path(args.out)
   out.mkdir(parents=True, exist_ok=True)
   tmp = pathlib.Path(tempfile.mkdtemp(prefix='scorectx_'))
@@ -144,7 +145,7 @@ def scalarise(mets):
 
 
 def score(args):
-  runs = discover(args.runs)
+  runs = discover(args.runs, args.task)
   out = pathlib.Path(args.out)
   with open(out / 'batches.pkl', 'rb') as f:
     batches = [neutral_context(b) for b in pickle.load(f)]
@@ -232,7 +233,7 @@ def penalty_stats(logp, g, confident=0.9, tail=0.05):
 
 def penalties(args):
   """Exact GP and Fisher penalty values of every checkpoint on the held-out batches."""
-  runs = discover(args.runs)
+  runs = discover(args.runs, args.task)
   out = pathlib.Path(args.out)
   with open(out / 'batches.pkl', 'rb') as f:
     batches = [neutral_context(b) for b in pickle.load(f)]
@@ -288,6 +289,7 @@ def main():
   p.add_argument('mode', choices=['collect', 'score', 'penalties'])
   p.add_argument('--runs', required=True)
   p.add_argument('--out', required=True)
+  p.add_argument('--task', default=None, help='only runs of this task, e.g. dmc_hopper_hop')
   p.add_argument('--episodes', type=int, default=1, help='per checkpoint (collect)')
   p.add_argument('--batches', type=int, default=32, help='report batches to keep (collect)')
   p.add_argument('--seed', type=int, default=0)

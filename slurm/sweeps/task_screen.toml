@@ -1,0 +1,45 @@
+# Task screen for the Fisher vs GP penalty (2026-12-18). On walker-run and
+# quadruped-walk the two penalties are nearly the same (R_F ~ 4 R_GP, same state
+# ranking, exact gradients cos 0.88-0.97; notes/penalty_comparison.md). They can
+# only differ where many latent rows are both confident and input-sensitive.
+# This screen trains baseline models only (the penalty arm does not change those
+# statistics) and probes their checkpoints:
+#
+#   score_ckpts.py collect   --runs ../runs/task_screen --task <task> --out ...
+#   score_ckpts.py penalties --runs ../runs/task_screen --task <task> --out ... --grad-points 16
+#
+# A task is a candidate for a full GPLD vs Fisher comparison if the share of R_F in
+# confident rows is well above ~6% or the GP vs exact-Fisher gradient cosine is
+# well below ~0.9. The probe also gives c = R_F / R_GP per task.
+name = "task_screen"
+account = "prj-02-llm-reasoning-kalathil"
+qos = "standard"
+exclude = ["dgx009"]   # 2026-12-17: numpy import fails there (bad /scratch view)
+time = "05:00:00"      # ~1.9 h per 500k env steps on walker; humanoid is slower
+pack = 1
+cpus_per_run = 24
+mem_per_run_gb = 48
+setup = [
+  "module load Anaconda3/2026.07-1",
+  'eval "$(conda shell.bash hook)"',
+  "conda activate klpld",
+]
+
+tasks = [
+  "dmc_hopper_hop", "dmc_finger_turn_hard", "dmc_cheetah_run",
+  "dmc_cup_catch", "dmc_cartpole_swingup_sparse",
+  "dmc_reacher_hard", "dmc_acrobot_swingup", "dmc_humanoid_walk",
+]
+seeds = [0]
+
+[wandb]
+project = "klpld"
+entity = "ml-wave"
+
+[env]
+STEPS = 250000       # agent steps = 500k env steps (action repeat 2)
+SAVE_EVERY = 62500   # checkpoints at 125k, 250k, 375k, 500k env steps
+
+[[arms]]
+name = "baseline"
+env = { ARM = "baseline" }
