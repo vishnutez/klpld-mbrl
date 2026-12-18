@@ -1,0 +1,66 @@
+# Quadruped-walk pilot (gated). Phase 1 on walker-run did not reproduce GPLD's
+# gain: our DreamerV3 baseline (654 +- 28) is far above the paper's (456 +- 62)
+# under an identical config (checked against ICLR App. H, Table 4), and GPLD at
+# lambda_0 = 0.25 fell below it (480 +- 87). Quadruped-walk has GPLD's largest
+# proprioceptive gain in the paper (+33% nAUC over 4M steps, Figure 2), but the
+# paper's baseline there is also weak (516 at 3M vs 947 at 1M in DreamerV3's
+# 2025 configuration), so the pilot is gated:
+#
+#   GATE at 1M env steps: if the baseline's mean eval return is already near
+#   800, there is no headroom for a speed-up; cancel the sweep.
+#
+# Arms: the two references, GPLD at a small lambda_0 (walker-run favoured small
+# coefficients, and both penalties get the same tuning budget), and the two
+# best Fisher coefficients from Phase 1. 5 arms x 3 seeds = 15 runs, 4M env
+# steps each (~16 h on an H200, ~3 GB per run).
+#
+#   python3 slurm/launch.py plan   slurm/sweeps/qwalk_pilot.toml
+#   python3 slurm/launch.py submit slurm/sweeps/qwalk_pilot.toml
+#   python analyze_sweep.py slurm/sweeps/qwalk_pilot.toml --ref baseline \
+#       --compare fisher-score-0.0625:gpld-0.25 --include-incomplete
+name = "qwalk_pilot"
+account = "prj-02-llm-reasoning-kalathil"
+qos = "standard"
+exclude = ["dgx009"]   # 2026-12-17: numpy import fails there (bad /scratch view)
+time = "30:00:00"      # ~4 h per 1M env steps in Phase 1; 4M steps + margin
+pack = 1
+cpus_per_run = 24
+mem_per_run_gb = 48
+setup = [
+  "module load Anaconda3/2026.07-1",
+  'eval "$(conda shell.bash hook)"',
+  "conda activate klpld",
+]
+
+tasks = ["dmc_quadruped_walk"]
+seeds = [0, 1, 2]
+
+[wandb]
+project = "klpld"
+entity = "ml-wave"
+
+[env]
+STEPS = 2000000      # agent steps = 4M env steps (action repeat 2)
+SAVE_EVERY = 500000  # checkpoints at 1M, 2M, 3M, 4M env steps
+SAMPLE_FRAC = 0.5
+DECAY_TYPE = "sqrt_time"
+
+[[arms]]
+name = "baseline"
+env = { ARM = "baseline" }
+
+[[arms]]
+name = "gpld-0.25"
+env = { ARM = "gpld", POST_LAM = 0.25 }
+
+[[arms]]
+name = "gpld-0.0625"
+env = { ARM = "gpld", POST_LAM = 0.0625 }
+
+[[arms]]
+name = "fisher-score-0.0625"
+env = { ARM = "fisher", POST_LAM = 0.0625, FISHER_ESTIMATOR = "score" }
+
+[[arms]]
+name = "fisher-score-0.125"
+env = { ARM = "fisher", POST_LAM = 0.125, FISHER_ESTIMATOR = "score" }
