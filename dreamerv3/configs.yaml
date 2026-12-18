@@ -123,6 +123,7 @@ defaults:
     repval_grad: True
     report: True
     report_openloop: True
+    report_penprobe: 0
     report_gradnorms: False
 
 size1m: &size1m

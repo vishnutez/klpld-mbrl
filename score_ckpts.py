@@ -58,10 +58,15 @@ def discover(runs_root):
   return out
 
 
-def make_config(logdir, tmp):
+def make_config(logdir, tmp, openloop=True, penprobe=0):
   config = elements.Config.load(str(logdir / 'config.yaml'))
-  return config.update({
-      'logdir': str(tmp), 'agent.report_openloop': True, 'jax.prealloc': False,
+  # Runs older than a report option lack its key, which update() rejects.
+  d = dict(config)
+  d['agent'] = dict(d['agent'])
+  d['agent'].setdefault('report_penprobe', 0)
+  return elements.Config(d).update({
+      'logdir': str(tmp), 'agent.report_openloop': openloop,
+      'agent.report_penprobe': penprobe, 'jax.prealloc': False,
       'run.envs': 1, 'run.eval_envs': 1})
 
 
@@ -182,20 +187,110 @@ def score(args):
   print(f'wrote {out / "scores.csv"}: {len(rows)} checkpoints')
 
 
+def spearman(a, b):
+  ra = np.argsort(np.argsort(a)).astype(np.float64)
+  rb = np.argsort(np.argsort(b)).astype(np.float64)
+  return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def penalty_stats(logp, g, confident=0.9, tail=0.05):
+  """Compare the GP and Fisher penalties from exact per-class sensitivities.
+
+  logp, g: [points, rows, classes]; g_k = ||d log p_k / d u||^2.
+  Per row, GP = sum_k p^2 g and Fisher = sum_k p g (see RSSM.penalty_probe).
+  """
+  p = np.exp(logp)
+  K = p.shape[-1]
+  gp_k, f_k = p ** 2 * g, p * g
+  gp, f = gp_k.sum(-1), f_k.sum(-1)                   # [points, rows]
+  ratio = f / np.maximum(gp, 1e-30)
+  maxp = p.max(-1)
+  ent = -(p * logp).sum(-1)
+  conf = maxp > confident
+  tailk = p < tail
+  share = lambda x, m: float(x[m].sum() / x.sum())
+  return {
+      'gp_row': float(gp.mean()), 'fisher_row': float(f.mean()),
+      'ratio_of_means': float(f.mean() / gp.mean()), 'K': K,
+      'ratio_q10': float(np.quantile(ratio, 0.1)),
+      'ratio_q50': float(np.quantile(ratio, 0.5)),
+      'ratio_q90': float(np.quantile(ratio, 0.9)),
+      'spearman_rows': spearman(gp.ravel(), f.ravel()),
+      'spearman_points': spearman(gp.sum(-1), f.sum(-1)),
+      'pearson_log_points': float(np.corrcoef(
+          np.log(gp.sum(-1)), np.log(f.sum(-1)))[0, 1]),
+      'entropy': float(ent.mean()), 'entropy_max': float(np.log(K)),
+      'maxp_q50': float(np.median(maxp)),
+      'frac_confident_rows': float(conf.mean()),
+      'gp_share_confident': share(gp, conf), 'fisher_share_confident': share(f, conf),
+      'gp_share_tail': share(gp_k, tailk), 'fisher_share_tail': share(f_k, tailk),
+      'frac_tail_entries': float(tailk.mean()),
+  }
+
+
+def penalties(args):
+  """Exact GP and Fisher penalty values of every checkpoint on the held-out batches."""
+  runs = discover(args.runs)
+  out = pathlib.Path(args.out)
+  with open(out / 'batches.pkl', 'rb') as f:
+    batches = [neutral_context(b) for b in pickle.load(f)]
+  batches = batches[:args.probe_batches]
+  B = batches[0]['is_first'].shape[0]
+  tmp = pathlib.Path(tempfile.mkdtemp(prefix='scorectx_'))
+  rows = []
+  by_arm = defaultdict(list)
+  for r in runs:
+    by_arm[r[1]].append(r)
+  for arm, rs in sorted(by_arm.items()):
+    config = make_config(rs[0][3], tmp, openloop=False, penprobe=args.probe_points)
+    rep = repeat_of(config)
+    agent = dmain.make_agent(config)
+    stream = iter(agent.stream(itertools.cycle(batches)))
+    for name, _, seed, logdir, ckpts in rs:
+      for step, ckpt in ckpts:
+        t0 = time.time()
+        load(agent, ckpt)
+        acc = defaultdict(list)
+        for _ in range(len(batches)):
+          _, mets = agent.report(agent.init_report(B), next(stream))
+          for k, v in mets.items():
+            if k.startswith('penprobe/'):
+              acc[k].append(np.asarray(v, np.float64))
+        for head in ('prior', 'post'):
+          st = penalty_stats(np.concatenate(acc[f'penprobe/{head}_logp']),
+                             np.concatenate(acc[f'penprobe/{head}_g']))
+          row = dict(run=name, arm=arm, seed=seed, agent_step=step, env_step=step * rep,
+                     head=head, n_points=len(batches) * args.probe_points, **st)
+          rows.append(row)
+          print(f'{name} step {step} {head}: ratio {st["ratio_of_means"]:.1f} '
+                f'[{st["ratio_q10"]:.1f}, {st["ratio_q90"]:.1f}] '
+                f'rho_pts {st["spearman_points"]:.2f} conf {st["frac_confident_rows"]:.2f} '
+                f'({time.time() - t0:.0f}s)', flush=True)
+    del agent
+  with open(out / 'penalties.csv', 'w', newline='') as f:
+    w = csv.DictWriter(f, fieldnames=list(rows[0]))
+    w.writeheader()
+    w.writerows(rows)
+  print(f'wrote {out / "penalties.csv"}: {len(rows)} rows')
+
+
 def main():
   p = argparse.ArgumentParser(description=__doc__,
                               formatter_class=argparse.RawDescriptionHelpFormatter)
-  p.add_argument('mode', choices=['collect', 'score'])
+  p.add_argument('mode', choices=['collect', 'score', 'penalties'])
   p.add_argument('--runs', required=True)
   p.add_argument('--out', required=True)
   p.add_argument('--episodes', type=int, default=1, help='per checkpoint (collect)')
   p.add_argument('--batches', type=int, default=32, help='report batches to keep (collect)')
   p.add_argument('--seed', type=int, default=0)
+  p.add_argument('--probe-batches', type=int, default=16, help='batches to probe (penalties)')
+  p.add_argument('--probe-points', type=int, default=64,
+                 help='(batch, time) points per batch to probe (penalties)')
   p.add_argument('--max-step', type=int, default=0,
                  help='collect only from checkpoints at or below this agent step (0: all), '
                       'so every run contributes the same checkpoints while some are unfinished')
   args = p.parse_args()
-  {'collect': collect, 'score': score}[args.mode](args)
+  {'collect': collect, 'score': score, 'penalties': penalties}[args.mode](args)
 
 
 if __name__ == '__main__':

@@ -875,6 +875,41 @@ class RSSM(nj.Module):
 
     return losses, metrics
 
+  def penalty_probe(self, deter, tokens, num):
+    """Exact per-class input sensitivities of the prior and posterior, for analysis.
+
+    For `num` points spread evenly over the flattened (batch, time) axis, returns
+    log p after unimix, [num, stoch, classes], and g_k = ||d log p_k / d u||^2 for
+    every class k, same shape, where u is the penalized input (prior: deter;
+    posterior: deter and tokens, both blocks summed, as in the penalties). Both
+    penalties follow exactly, row by row:
+      GP     = ||d p / d u||_F^2       = sum_k p_k^2 g_k
+      Fisher = tr F = E_{k~p} g_k      = sum_k p_k   g_k
+    One vector-Jacobian product per output entry (stoch * classes of them), so
+    this is far costlier than the training estimators; report-only.
+    """
+    B, T = deter.shape[:2]
+    deter = deter.reshape((B * T, -1))
+    tokens = tokens.reshape((B * T, -1))
+    idx = jnp.linspace(0, B * T - 1, num).astype(jnp.int32)
+    deter, tokens = deter[idx], tokens[idx]
+    out = {}
+    heads = (
+        ('prior', lambda d: self._log_probs(self._prior(d)), (deter,)),
+        ('post', lambda d, t: self._log_probs(self._post_logits(d, t)),
+         (deter, tokens)))
+    for head, fn, primals in heads:
+      logp, vjp = jax.vjp(fn, *primals)
+      S, K = logp.shape[1:]
+      def one(k, logp=logp, vjp=vjp, S=S, K=K):
+        e = jax.nn.one_hot(k, S * K, dtype=logp.dtype).reshape(S, K)
+        e = jnp.broadcast_to(e, logp.shape)
+        return sum(jnp.sum(jnp.square(g.astype(f32)), -1) for g in vjp(e))
+      g = jax.lax.map(one, jnp.arange(S * K))          # [S*K, num]
+      out[f'penprobe/{head}_g'] = g.T.reshape(num, S, K)
+      out[f'penprobe/{head}_logp'] = logp.astype(f32)
+    return out
+
   def _log_probs(self, logits):
     """Normalized log of the categorical probabilities after unimix."""
     cat = embodied.jax.outs.Categorical(logits, self.unimix)

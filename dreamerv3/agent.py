@@ -418,6 +418,14 @@ class Agent(embodied.jax.Agent):
         carry, obs, prevact, training=False)
     metrics.update(mets)
 
+    # Exact per-class sensitivities for comparing the GP and Fisher penalties
+    # offline (score_ckpts.py penalties). Off by default: it costs one backward
+    # pass per categorical entry.
+    probe = int(self.config.get('report_penprobe', 0))
+    if probe:
+      metrics.update(self.dyn.penalty_probe(
+          entries[1]['deter'], outs['tokens'], probe))
+
     # Grad norms
     if self.config.report_gradnorms:
       for key in self.scales:
