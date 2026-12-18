@@ -58,15 +58,17 @@ def discover(runs_root):
   return out
 
 
-def make_config(logdir, tmp, openloop=True, penprobe=0):
+def make_config(logdir, tmp, openloop=True, penprobe=0, gradprobe=0):
   config = elements.Config.load(str(logdir / 'config.yaml'))
   # Runs older than a report option lack its key, which update() rejects.
   d = dict(config)
   d['agent'] = dict(d['agent'])
   d['agent'].setdefault('report_penprobe', 0)
+  d['agent'].setdefault('report_gradprobe', 0)
   return elements.Config(d).update({
       'logdir': str(tmp), 'agent.report_openloop': openloop,
-      'agent.report_penprobe': penprobe, 'jax.prealloc': False,
+      'agent.report_penprobe': penprobe, 'agent.report_gradprobe': gradprobe,
+      'jax.prealloc': False,
       'run.envs': 1, 'run.eval_envs': 1})
 
 
@@ -242,7 +244,8 @@ def penalties(args):
   for r in runs:
     by_arm[r[1]].append(r)
   for arm, rs in sorted(by_arm.items()):
-    config = make_config(rs[0][3], tmp, openloop=False, penprobe=args.probe_points)
+    config = make_config(rs[0][3], tmp, openloop=False, penprobe=args.probe_points,
+                         gradprobe=args.grad_points)
     rep = repeat_of(config)
     agent = dmain.make_agent(config)
     stream = iter(agent.stream(itertools.cycle(batches)))
@@ -254,17 +257,22 @@ def penalties(args):
         for _ in range(len(batches)):
           _, mets = agent.report(agent.init_report(B), next(stream))
           for k, v in mets.items():
-            if k.startswith('penprobe/'):
+            if k.startswith(('penprobe/', 'gradprobe/')):
               acc[k].append(np.asarray(v, np.float64))
         for head in ('prior', 'post'):
           st = penalty_stats(np.concatenate(acc[f'penprobe/{head}_logp']),
                              np.concatenate(acc[f'penprobe/{head}_g']))
           row = dict(run=name, arm=arm, seed=seed, agent_step=step, env_step=step * rep,
                      head=head, n_points=len(batches) * args.probe_points, **st)
+          pre = f'gradprobe/{head}_'
+          row.update({k[len(pre):]: float(np.mean(v)) for k, v in sorted(acc.items())
+                      if k.startswith(pre)})
           rows.append(row)
           print(f'{name} step {step} {head}: ratio {st["ratio_of_means"]:.1f} '
                 f'[{st["ratio_q10"]:.1f}, {st["ratio_q90"]:.1f}] '
                 f'rho_pts {st["spearman_points"]:.2f} conf {st["frac_confident_rows"]:.2f} '
+                f'cos_gp_f {row.get("cos_gp__fisher", np.nan):.2f} '
+                f'cos_gp_semi {row.get("cos_gp__fisher_semi", np.nan):.2f} '
                 f'({time.time() - t0:.0f}s)', flush=True)
     del agent
   with open(out / 'penalties.csv', 'w', newline='') as f:
@@ -286,6 +294,9 @@ def main():
   p.add_argument('--probe-batches', type=int, default=16, help='batches to probe (penalties)')
   p.add_argument('--probe-points', type=int, default=64,
                  help='(batch, time) points per batch to probe (penalties)')
+  p.add_argument('--grad-points', type=int, default=0,
+                 help='points per batch for the parameter-gradient cosines of the exact '
+                      'GP and Fisher penalties (penalties; 0: skip)')
   p.add_argument('--max-step', type=int, default=0,
                  help='collect only from checkpoints at or below this agent step (0: all), '
                       'so every run contributes the same checkpoints while some are unfinished')

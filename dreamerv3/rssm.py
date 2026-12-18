@@ -875,40 +875,57 @@ class RSSM(nj.Module):
 
     return losses, metrics
 
+  def _probe_points(self, deter, tokens, num):
+    B, T = deter.shape[:2]
+    idx = jnp.linspace(0, B * T - 1, num).astype(jnp.int32)
+    return deter.reshape((B * T, -1))[idx], tokens.reshape((B * T, -1))[idx]
+
+  def _class_sens(self, head, deter, tokens):
+    """log p after unimix and g_k = ||d log p_k / d u||^2 for every class k,
+    both [points, stoch, classes]; u is the penalized input (prior: deter;
+    posterior: deter and tokens, both blocks summed, as in the penalties).
+    One vector-Jacobian product per output entry. Differentiable in the
+    parameters, so penalty_grads can take gradients through it."""
+    if head == 'prior':
+      fn, primals = (lambda d: self._log_probs(self._prior(d))), (deter,)
+    else:
+      fn = lambda d, t: self._log_probs(self._post_logits(d, t))
+      primals = (deter, tokens)
+    logp, vjp = jax.vjp(fn, *primals)
+    num, S, K = logp.shape
+    def one(k):
+      e = jax.nn.one_hot(k, S * K, dtype=logp.dtype).reshape(S, K)
+      e = jnp.broadcast_to(e, logp.shape)
+      return sum(jnp.sum(jnp.square(g.astype(f32)), -1) for g in vjp(e))
+    g = jax.lax.map(one, jnp.arange(S * K))            # [S*K, num]
+    return logp.astype(f32), g.T.reshape(num, S, K)
+
   def penalty_probe(self, deter, tokens, num):
     """Exact per-class input sensitivities of the prior and posterior, for analysis.
 
     For `num` points spread evenly over the flattened (batch, time) axis, returns
-    log p after unimix, [num, stoch, classes], and g_k = ||d log p_k / d u||^2 for
-    every class k, same shape, where u is the penalized input (prior: deter;
-    posterior: deter and tokens, both blocks summed, as in the penalties). Both
-    penalties follow exactly, row by row:
+    log p and g (see _class_sens). Both penalties follow exactly, row by row:
       GP     = ||d p / d u||_F^2       = sum_k p_k^2 g_k
       Fisher = tr F = E_{k~p} g_k      = sum_k p_k   g_k
-    One vector-Jacobian product per output entry (stoch * classes of them), so
-    this is far costlier than the training estimators; report-only.
+    Far costlier than the training estimators; report-only.
     """
-    B, T = deter.shape[:2]
-    deter = deter.reshape((B * T, -1))
-    tokens = tokens.reshape((B * T, -1))
-    idx = jnp.linspace(0, B * T - 1, num).astype(jnp.int32)
-    deter, tokens = deter[idx], tokens[idx]
+    deter, tokens = self._probe_points(deter, tokens, num)
     out = {}
-    heads = (
-        ('prior', lambda d: self._log_probs(self._prior(d)), (deter,)),
-        ('post', lambda d, t: self._log_probs(self._post_logits(d, t)),
-         (deter, tokens)))
-    for head, fn, primals in heads:
-      logp, vjp = jax.vjp(fn, *primals)
-      S, K = logp.shape[1:]
-      def one(k, logp=logp, vjp=vjp, S=S, K=K):
-        e = jax.nn.one_hot(k, S * K, dtype=logp.dtype).reshape(S, K)
-        e = jnp.broadcast_to(e, logp.shape)
-        return sum(jnp.sum(jnp.square(g.astype(f32)), -1) for g in vjp(e))
-      g = jax.lax.map(one, jnp.arange(S * K))          # [S*K, num]
-      out[f'penprobe/{head}_g'] = g.T.reshape(num, S, K)
-      out[f'penprobe/{head}_logp'] = logp.astype(f32)
+    for head in ('prior', 'post'):
+      logp, g = self._class_sens(head, deter, tokens)
+      out[f'penprobe/{head}_g'] = g
+      out[f'penprobe/{head}_logp'] = logp
     return out
+
+  def penalty_value(self, deter, tokens, head, kind):
+    """Exact penalty on the given points, averaged over points and rows.
+    kind: 'gp' (sum p^2 g), 'fisher' (sum p g), or 'fisher_semi' (sum sg(p) g),
+    whose parameter gradient is the expected gradient of the 'score' training
+    estimator, which samples the class with a stop-gradient."""
+    logp, g = self._class_sens(head, deter, tokens)
+    p = jnp.exp(logp)
+    w = {'gp': p ** 2, 'fisher': p, 'fisher_semi': sg(p)}[kind]
+    return (w * g).sum(-1).mean()
 
   def _log_probs(self, logits):
     """Normalized log of the categorical probabilities after unimix."""

@@ -426,6 +426,31 @@ class Agent(embodied.jax.Agent):
       metrics.update(self.dyn.penalty_probe(
           entries[1]['deter'], outs['tokens'], probe))
 
+    # Parameter-gradient agreement of the exact GP and Fisher penalties
+    # (score_ckpts.py penalties --grads). Off by default; second order.
+    gprobe = int(self.config.get('report_gradprobe', 0))
+    if gprobe:
+      pd, pt = self.dyn._probe_points(entries[1]['deter'], outs['tokens'], gprobe)
+      pd, pt = sg(pd), sg(pt)
+      kinds = ('gp', 'fisher', 'fisher_semi')
+      for head in ('prior', 'post'):
+        grads = {}
+        for kind in kinds:
+          fn = lambda d, t, head=head, kind=kind: self.dyn.penalty_value(
+              d, t, head, kind)
+          # Only the head's own layers enter the penalty on fixed inputs.
+          sub = {'prior': 'prior', 'post': 'obs'}[head]
+          target = f'{self.dyn.path}/{sub}[^/]*'
+          grads[kind] = jax.tree.leaves(nj.grad(fn, [target])(pd, pt)[-1])
+        dot = lambda a, b: sum(jnp.sum(x.astype(f32) * y.astype(f32))
+                               for x, y in zip(a, b))
+        norm = {k: jnp.sqrt(dot(v, v)) for k, v in grads.items()}
+        for i, a in enumerate(kinds):
+          metrics[f'gradprobe/{head}_norm_{a}'] = norm[a]
+          for b in kinds[i + 1:]:
+            metrics[f'gradprobe/{head}_cos_{a}__{b}'] = (
+                dot(grads[a], grads[b]) / (norm[a] * norm[b] + 1e-30))
+
     # Grad norms
     if self.config.report_gradnorms:
       for key in self.scales:
