@@ -4,7 +4,8 @@
 name = "pilot_pack4"
 account = "prj-02-llm-reasoning-kalathil"
 qos = "standard"
-time = "02:00:00"
+exclude = ["dgx009"]   # 2026-12-17: numpy import fails there (bad /scratch view)
+time = "04:00:00"
 pack = 4
 cpus_per_run = 24
 mem_per_run_gb = 48

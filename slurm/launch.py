@@ -38,6 +38,7 @@ DEFAULTS = dict(
     account=None,
     qos='standard',
     partition=None,
+    exclude=[],           # nodes to avoid, e.g. ones with a broken /scratch view
     time='06:00:00',
     pack=1,
     cpus_per_run=24,      # 16 train + 4 eval env processes + headroom
@@ -136,6 +137,8 @@ def sbatch_script(spec, manifest, num_chunks):
     lines.append(f'#SBATCH --qos={spec["qos"]}')
   if spec['partition']:
     lines.append(f'#SBATCH --partition={spec["partition"]}')
+  if spec['exclude']:
+    lines.append(f'#SBATCH --exclude={",".join(spec["exclude"])}')
   lines += ['', 'set -eo pipefail', *spec['setup'], f'cd {shlex.quote(str(REPO))}',
             'python3 slurm/launch.py run-chunk '
             f'{shlex.quote(str(manifest))} "$SLURM_ARRAY_TASK_ID"', '']
