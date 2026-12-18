@@ -7,6 +7,7 @@ set -euo pipefail
 #
 #   ARM=baseline ENV_NAME=dmc_walker_run SEEDS="0 1 2" ./run_arm.sh
 #   ARM=gpld POST_LAM=0.25 ./run_arm.sh
+#   ARM=fisher POST_LAM=0.125 FISHER_ESTIMATOR=score ./run_arm.sh
 #   ARM=sn COEFF_OUT=60 ./run_arm.sh
 #   DRY_RUN=1 ARM=vat ./run_arm.sh      # print the command, run nothing
 #
@@ -14,7 +15,7 @@ set -euo pipefail
 # are set, or where the selector disagrees with the settings.
 # ------------------------------------------------------------------------------
 
-ARM="${ARM:-baseline}"          # baseline | gpld | sn | vat | noisec | noisei
+ARM="${ARM:-baseline}"          # baseline | gpld | fisher | sn | vat | noisec | noisei
 ENV_NAME="${ENV_NAME:-dmc_walker_run}"
 SEEDS="${SEEDS:-0 1 2 3 4}"
 STEPS="${STEPS:-500000}"        # AGENT steps; env steps = STEPS * REPEAT
@@ -49,6 +50,11 @@ DECAY_FACTOR="${DECAY_FACTOR:-0.9}"
 # ---- per-arm knobs -----------------------------------------------------------
 GP_ROWS="${GP_ROWS:-32}"
 GP_ROWS_RANDOM="${GP_ROWS_RANDOM:-False}"
+
+FISHER_ESTIMATOR="${FISHER_ESTIMATOR:-score}"   # score | weighted
+FISHER_ROWS="${FISHER_ROWS:-32}"
+FISHER_PROBES="${FISHER_PROBES:-1}"
+FISHER_WEIGHT_GRAD="${FISHER_WEIGHT_GRAD:-True}"  # weighted only
 
 VAT_EPS="${VAT_EPS:-0.1}"
 VAT_MODE="${VAT_MODE:-finite_diff}"
@@ -96,6 +102,16 @@ case "$ARM" in
       ${P}.gp_rows_random ${GP_ROWS_RANDOM} ${P}.start_step ${START_STEP} \
       $(decay_args "$P")"
     ;;
+  fisher)
+    P="--agent.dyn.rssm.fisher"
+    SUFFIX="fisher_${FISHER_ESTIMATOR}_prior${PRIOR_LAM}_post${POST_LAM}_rows${FISHER_ROWS}_${DECAY_TYPE}"
+    ARM_ARGS="--agent.dyn.rssm.reg.typ fisher \
+      ${P}.prior_lam ${PRIOR_LAM} ${P}.post_lam ${POST_LAM} \
+      ${P}.sample_frac ${SAMPLE_FRAC} ${P}.estimator ${FISHER_ESTIMATOR} \
+      ${P}.rows ${FISHER_ROWS} ${P}.probes ${FISHER_PROBES} \
+      ${P}.weight_grad ${FISHER_WEIGHT_GRAD} ${P}.start_step ${START_STEP} \
+      $(decay_args "$P")"
+    ;;
   vat)
     P="--agent.dyn.rssm.vat"
     SUFFIX="vat_prior${PRIOR_LAM}_post${POST_LAM}_eps${VAT_EPS}_xi${VAT_XI}_${DECAY_TYPE}"
@@ -136,7 +152,7 @@ case "$ARM" in
       ${P}.prior ${SN_PRIOR} ${P}.post ${SN_POST}"
     ;;
   *)
-    echo "Unknown ARM=${ARM}. Use: baseline | gpld | sn | vat | noisec | noisei" >&2
+    echo "Unknown ARM=${ARM}. Use: baseline | gpld | fisher | sn | vat | noisec | noisei" >&2
     exit 1
     ;;
 esac

@@ -68,6 +68,15 @@ DEFAULT_NOISE = dict(
     sigma_mode='relative', perturb_imagine=False, sample_frac=0.25,
     **_SCHEDULE)
 
+# Fisher-weighted Jacobian penalty: the small-perturbation limit of the KL
+# between neighboring posteriors (see RSSM._fisher_penalty). estimator='score'
+# uses the categorical score as the probe; 'weighted' uses Rademacher probes
+# scaled by 1/sqrt(p). weight_grad only affects 'weighted': True gives the
+# exact gradient of the penalty, False stops the gradient through 1/sqrt(p).
+DEFAULT_FISHER = dict(
+    prior_lam=0.0, post_lam=0.0, sample_frac=0.25, estimator='score',
+    rows=32, probes=1, probe_unroll=True, weight_grad=True, **_SCHEDULE)
+
 
 class RSSM(nj.Module):
 
@@ -91,6 +100,7 @@ class RSSM(nj.Module):
   sn: dict = {}
   vat: dict = {}
   noise: dict = {}
+  fisher: dict = {}
 
   # Loss names contributed by each regularizer arm. 'sn' is absent because
   # spectral normalization is a reparameterization, not a loss term.
@@ -100,6 +110,7 @@ class RSSM(nj.Module):
       'sn': (),
       'vat': ('vat_prior', 'vat_post'),
       'noise': ('noise_prior', 'noise_post'),
+      'fisher': ('fisher_prior', 'fisher_post'),
   }
 
   def __init__(self, act_space, **kw):
@@ -114,6 +125,7 @@ class RSSM(nj.Module):
     self._sn = fill(DEFAULT_SN, self.sn)
     self._vat = fill(DEFAULT_VAT, self.vat)
     self._noise = fill(DEFAULT_NOISE, self.noise)
+    self._fisher = fill(DEFAULT_FISHER, self.fisher)
     # Spectral normalization is a reparameterization, so like injection it is
     # resolved once here into Python bools. When the arm is off these are
     # False, no SNLinear is ever constructed, and the params tree, RNG stream
@@ -146,6 +158,7 @@ class RSSM(nj.Module):
     active = {
         'gp': lams(self._gp),
         'vat': lams(self._vat),
+        'fisher': lams(self._fisher),
         'noise': (
             lams(self._noise) if self._noise['mode'] == 'consistency' else (
                 float(self._noise['sigma']) > 0 and
@@ -172,6 +185,12 @@ class RSSM(nj.Module):
           f"reg.typ is {typ!r} but {live[0]!r} is the arm that is actually "
           f'configured. Set reg.typ to {live[0]!r}, or zero the {live[0]} '
           'settings.')
+    if typ == 'fisher':
+      estimator = self._fisher.get('estimator', 'score')
+      if estimator not in ('score', 'weighted'):
+        raise ValueError(
+            f"Unknown fisher.estimator {estimator!r}; expected 'score' or "
+            "'weighted'.")
     if typ == 'sn':
       has_out = float(self._sn.get('coeff_out', 0.0)) > 0
       has_hidden = float(self._sn.get('coeff', 0.0)) > 0
@@ -748,6 +767,9 @@ class RSSM(nj.Module):
     if typ == 'vat' and lam(self._vat):
       return self._vat_penalty(deter, tokens, acts, reset, training)
 
+    if typ == 'fisher' and lam(self._fisher):
+      return self._fisher_penalty(deter, tokens, acts, reset, training)
+
     return {}, {}
 
   def _gradient_penalty(self, deter, tokens, acts, reset, training):
@@ -850,6 +872,92 @@ class RSSM(nj.Module):
           self._post_probs, (deter_flat[indices], tokens_flat[indices]),
           rng_post, jax.random.fold_in(rng_rows, 1))
       _record('gp_post', energies, num_rows)
+
+    return losses, metrics
+
+  def _log_probs(self, logits):
+    """Normalized log of the categorical probabilities after unimix."""
+    cat = embodied.jax.outs.Categorical(logits, self.unimix)
+    return jax.nn.log_softmax(cat.logits, axis=-1)
+
+  def _fisher_penalty(self, deter, tokens, acts, reset, training):
+    """Fisher-weighted Jacobian penalty on the categorical rows.
+
+    The small-perturbation limit of the KL between neighboring posteriors:
+    KL(p(u + h v) || p(u)) = (h^2 / 2) v^T F(u) v + O(h^3), where for row i
+
+      F_i = J_i^T diag(1 / p_i) J_i,   J_i = d p_i / d u,
+
+    and p_i is the i-th row's probabilities after unimix. Averaging over
+    directions gives tr F_i, so the penalty per sampled state is
+
+      FISHER = (1 / num_rows) * sum_i tr F_i
+             = (1 / num_rows) * sum_i ||diag(p_i)^(-1/2) J_i||_F^2.
+
+    This is the GP penalty with each output row of J_i rescaled by 1/sqrt(p):
+    in logit coordinates GP is tr(J_l^T S^2 J_l) and this is tr(J_l^T S J_l),
+    with S = diag(p) - p p^T. Since S^2 <= S/2, it is at least twice the GP
+    energy at the same weights, so lambda needs retuning rather than reusing.
+
+    Two unbiased estimators of tr F_i, each one vector-Jacobian product per
+    row and probe, the same cost as GP:
+
+      'score'    : y ~ p_i, g = grad_u log p_i(y | u). tr F_i = E_y ||g||^2
+                   is the definition of the Fisher trace. No 1/p appears, so
+                   it is numerically safe. y is drawn with a stop-gradient, so
+                   the parameter gradient omits the term from y's own
+                   distribution depending on the parameters (a semi-gradient).
+      'weighted' : xi ~ Rademacher, g = J_i^T (xi / sqrt(p_i)). With
+                   weight_grad=True the parameter gradient is exact. The
+                   probe weights reach sqrt(C / unimix) (40 at C=16, 1%
+                   unimix), which raises the estimator's variance.
+
+    Like GP: prior is d p(h) / d h, posterior is d p(h, e) / d (h, e) with both
+    blocks summed, and inputs are NOT stop-gradiented, so the penalty also
+    trains the recurrent core and the encoder.
+    """
+    cfg = self._fisher
+    losses, metrics = {}, {}
+    pts = self._sample_points(deter, tokens, reset, cfg['sample_frac'])
+    sample_size = pts['sample_size']
+    estimator = cfg['estimator']
+    num_probes = max(1, int(cfg['probes']))
+    unroll = bool(cfg['probe_unroll'])
+
+    for head, logits_fn, primals, key in self._arm_heads(cfg, pts):
+      name = f'fisher_{head}'
+      logp_fn = lambda *xs, f=logits_fn: self._log_probs(f(*xs))
+      logp = logp_fn(*primals)                          # [sample, stoch, cls]
+      stoch_dim, classes_dim = logp.shape[1], logp.shape[2]
+      num_rows = max(1, min(int(cfg['rows']), stoch_dim))
+      rows = jnp.arange(num_rows)
+      keys = jax.random.split(key, num_rows)
+      row_logp = jnp.moveaxis(logp[:, :num_rows], 1, 0)  # [rows, sample, cls]
+
+      if estimator == 'score':
+        def draw(k, lp):
+          y = jax.random.categorical(
+              k, sg(lp), axis=-1, shape=(num_probes, sample_size))
+          return jax.nn.one_hot(y, classes_dim, dtype=lp.dtype)
+        eps = jax.vmap(draw)(keys, row_logp)            # [rows, probes, s, c]
+        fn = logp_fn
+      else:
+        xi = jax.vmap(lambda k: jax.random.rademacher(
+            k, (num_probes, sample_size, classes_dim), dtype=logp.dtype))(keys)
+        weight = jnp.exp(-0.5 * row_logp)               # 1 / sqrt(p)
+        if not cfg['weight_grad']:
+          weight = sg(weight)
+        eps = xi * weight[:, None]                      # [rows, probes, s, c]
+        fn = lambda *xs, f=logp_fn: jnp.exp(f(*xs))
+
+      energies = self._row_energies(fn, primals, rows, eps, unroll=unroll)
+      per_row = energies.mean(axis=1)     # probe average
+      per_sample = per_row.mean(axis=0)   # average over the selected rows
+      losses[name] = self._scatter(per_sample, pts)
+      metrics[name] = per_sample.mean()
+      metrics[f'{name}_total'] = per_row.sum(axis=0).mean()
+      metrics[f'{name}_row_std'] = jnp.std(per_row.mean(axis=1))
+      metrics[f'{name}_min_prob'] = jnp.exp(row_logp.min())
 
     return losses, metrics
 

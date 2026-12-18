@@ -94,8 +94,8 @@ def compute_decayed_lambda(base_lam, step, reg_config, env_to_opt_ratio=1.0):
   Args:
     base_lam: Base lambda value from config (e.g. prior_lam or post_lam).
     step: Current optimizer step (self.opt.step).
-    reg_config: Config dict for the active regularizer arm (gp, vat or
-      noise). All three carry the same schedule key names. Uses 'start_step' (in env steps) to gate
+    reg_config: Config dict for the active regularizer arm (gp, fisher,
+      vat or noise). All three carry the same schedule key names. Uses 'start_step' (in env steps) to gate
       activation: lambda is 0 before start_step, then jumps to base_lam
       and any configured decay schedule runs from that point onward.
     env_to_opt_ratio: Conversion factor = train_ratio / (batch_size * batch_length).
