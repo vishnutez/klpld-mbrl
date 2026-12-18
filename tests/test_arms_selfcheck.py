@@ -12,6 +12,7 @@ Checks:
      reg.typ=none -- the guarantee that adding SN left the other arms alone
   4. a binding spectral cap leaves sigma(W) at coeff_out and logs that it binds
   5. injection changes the forward pass without adding a loss term
+  6. both Fisher estimators match the exact Fisher trace, with finite gradients
 """
 
 import pathlib
@@ -75,6 +76,13 @@ def test_arms_produce_their_losses():
       ('baseline', dict(reg=dict(typ='none')), set()),
       ('gpld', dict(reg=dict(typ='gp'),
                     gp=dict(post_lam=0.5, sample_frac=0.5)), {'gp_post'}),
+      ('fisher-score', dict(reg=dict(typ='fisher'),
+                            fisher=dict(post_lam=0.5, sample_frac=0.5)),
+       {'fisher_post'}),
+      ('fisher-weighted', dict(reg=dict(typ='fisher'),
+                               fisher=dict(post_lam=0.5, sample_frac=0.5,
+                                           estimator='weighted')),
+       {'fisher_post'}),
       ('vat', dict(reg=dict(typ='vat'),
                    vat=dict(post_lam=0.25, eps=0.1, xi=3.0,
                             xi_mode='relative_to_eps')), {'vat_post'}),
@@ -101,6 +109,12 @@ def test_guards_reject_useless_configs():
                vat=dict(post_lam=0.5))
   expect_error('is the arm that is actually',
                reg=dict(typ='none'), gp=dict(post_lam=0.5))
+  expect_error('Only one smoothness regularizer',
+               reg=dict(typ='fisher'), fisher=dict(post_lam=0.5),
+               gp=dict(post_lam=0.5))
+  expect_error('Unknown fisher.estimator',
+               reg=dict(typ='fisher'),
+               fisher=dict(post_lam=0.5, estimator='exact'))
   expect_error('both sn.coeff and sn.coeff_out are 0',
                reg=dict(typ='sn'), sn=dict(coeff=0.0, coeff_out=0.0))
   expect_error('constrains nothing',
@@ -145,6 +159,64 @@ def test_injection_changes_forward_without_a_loss():
       for k in base_losses)
   assert moved, 'injection did not perturb the forward pass'
   print('  injection: no new loss term, forward pass changed')
+
+
+def test_fisher_estimators_match_exact():
+  """Both estimators average to the exact (1/K) sum_i tr F_i, and the
+  penalty's parameter gradient is finite.
+
+  tr F_i = sum_y ||d p_i(y) / d u||^2 / p_i(y), computed with a full Jacobian
+  (jacrev) on every batch point. With sample_frac=1 the logged metric is the
+  estimator averaged over all points, so with many probes it must land within
+  Monte Carlo error of the exact value.
+  """
+  tokens, acts, reset = inputs()
+  probes = 20000
+
+  def make(estimator):
+    return rssm_mod.RSSM(
+        ACT_SPACE, **DIMS, name='dyn', reg=dict(typ='fisher'),
+        fisher=dict(post_lam=1.0, sample_frac=1.0, estimator=estimator,
+                    probes=probes))
+
+  def fn(estimator):
+    def inner(tokens, acts, reset):
+      dyn = make(estimator)
+      _, _, losses, feat, metrics = dyn.loss(
+          dyn.initial(B), tokens, acts, reset, training=True)
+      deter = feat['deter'].reshape((B * T, -1))
+      toks = tokens.reshape((B * T, -1))
+      def trace_f(d, t):
+        probs = lambda d, t: dyn._probs(dyn._post_logits(d[None], t[None]))[0]
+        jd, jt = jax.jacrev(probs, argnums=(0, 1))(d, t)   # [K, C, D] each
+        sq = jnp.sum(jd ** 2, -1) + jnp.sum(jt ** 2, -1)    # [K, C]
+        return jnp.mean(jnp.sum(sq / probs(d, t), -1))      # mean over rows
+      exact = jax.vmap(trace_f)(deter, toks).mean()
+      return metrics['fisher_post'], exact, losses['fisher_post'].mean()
+    return inner
+
+  key = jax.random.PRNGKey(0)
+  params, _ = nj.pure(fn('score'))({}, tokens, acts, reset,
+                                   seed=key, create=True)
+  for estimator in ('score', 'weighted'):
+    _, (est, exact, _) = nj.pure(fn(estimator))(
+        params, tokens, acts, reset, seed=key, create=False)
+    est, exact = float(est), float(exact)
+    rel = abs(est - exact) / exact
+    assert rel < 0.03, (estimator, est, exact, rel)
+    print(f'  fisher-{estimator:8s} estimate {est:.5f} vs exact {exact:.5f} '
+          f'(rel err {rel:.1e}, {probes} probes)')
+
+  def penalty(params):
+    _, (_, _, loss) = nj.pure(fn('weighted'))(
+        params, tokens, acts, reset, seed=key, create=False)
+    return loss
+  grads = jax.grad(penalty)(params)
+  leaves = [np.asarray(g) for g in jax.tree.leaves(grads)]
+  assert all(np.isfinite(g).all() for g in leaves)
+  assert any(np.abs(g).max() > 0 for g in leaves), 'penalty has no gradient'
+  print(f'  fisher-weighted gradient finite and nonzero over '
+        f'{len(leaves)} parameter tensors')
 
 
 if __name__ == '__main__':
