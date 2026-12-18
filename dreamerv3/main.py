@@ -224,8 +224,11 @@ def make_logger(config):
       outputs.append(elements.logger.ExpaOutput(
           exp, run, proj, config.logger.user, config.flat))
     elif output == 'wandb':
-      name = '/'.join(logdir.split('/')[-4:])
-      outputs.append(elements.logger.WandBOutput(name))
+      # WANDB_NAME (set by slurm/launch.py) wins; project, entity, group and
+      # tags come from the usual WANDB_* environment variables.
+      name = os.environ.get('WANDB_NAME') or '/'.join(logdir.split('/')[-4:])
+      outputs.append(elements.logger.WandBOutput(
+          name, config=dict(config.flat)))
     elif output == 'scope':
       outputs.append(elements.logger.ScopeOutput(elements.Path(logdir)))
     else:

@@ -33,6 +33,7 @@ COMPUTE_DTYPE="${COMPUTE_DTYPE:-bfloat16}"
 PREALLOC="${PREALLOC:-True}"
 DRY_RUN="${DRY_RUN:-0}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"     # appended verbatim to the dreamerv3.main command
+WANDB="${WANDB:-0}"              # 1 = also log to wandb (WANDB_PROJECT, WANDB_ENTITY, ... from env)
 
 # ---- shared penalty knobs ----------------------------------------------------
 # Posterior head only is the protocol default: the published comparators are all
@@ -172,6 +173,9 @@ echo "========================================"
 
 mkdir -p "$LOGDIR_ROOT"
 
+LOGGER_ARGS=""
+if [[ "$WANDB" == "1" ]]; then LOGGER_ARGS="--logger.outputs jsonl,scope,wandb"; fi
+
 for seed in $SEEDS; do
   echo "=== ${ARM} | ${ENV_NAME} | seed ${seed} ==="
   export PYTHONHASHSEED="${seed}"
@@ -194,6 +198,7 @@ for seed in $SEEDS; do
     --jax.compute_dtype "${COMPUTE_DTYPE}"
     --jax.prealloc "${PREALLOC}"
     ${ARM_ARGS}
+    ${LOGGER_ARGS}
     ${EXTRA_ARGS})
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '%q ' "${CMD[@]}"; echo; continue

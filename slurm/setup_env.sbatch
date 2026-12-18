@@ -28,6 +28,7 @@ export PIP_CACHE_DIR="/scratch/user/$USER/pip-cache"
 pip install -U pip setuptools wheel
 pip install -e .
 pip install -U "jax[cuda12]==0.4.33"
+pip install "wandb[media]==0.31.3"   # wandb logger output; media for open-loop videos
 
 python - <<'PY'
 import jax, jaxlib, dm_control, ninjax, elements

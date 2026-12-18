@@ -46,6 +46,7 @@ DEFAULTS = dict(
     max_concurrent=None,  # cap on simultaneously running array tasks
     setup=[],             # shell lines run before training, e.g. conda activate
     env={},               # run_arm.sh variables shared by every run
+    wandb=None,           # {project, entity}: also log each run to wandb
 )
 
 
@@ -84,6 +85,16 @@ def expand_runs(spec):
     env.update({k: str(v) for k, v in arm['env'].items()})
     env.update(
         ENV_NAME=task, SEEDS=str(seed), LOGDIR_ROOT=str(run_dir / 'logdir'))
+    if spec['wandb']:
+      # One wandb run per launcher run, grouped by sweep; run_arm.sh turns on
+      # the wandb logger output when WANDB=1.
+      env.update(
+          WANDB='1', WANDB_PROJECT=spec['wandb']['project'],
+          WANDB_RUN_GROUP=spec['name'], WANDB_NAME=run_id,
+          WANDB_JOB_TYPE=arm['name'], WANDB_DIR=str(run_dir),
+          WANDB_TAGS=f'{task},{arm["name"]},{spec["name"]}')
+      if spec['wandb'].get('entity'):
+        env['WANDB_ENTITY'] = spec['wandb']['entity']
     if int(spec['pack']) > 1:
       # Several runs share one GPU: allocate on demand instead of grabbing it.
       env['PREALLOC'] = 'False'

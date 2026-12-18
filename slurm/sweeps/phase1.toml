@@ -1,0 +1,62 @@
+# Phase 1 (notes/experiment_plan_klpld.md): choose KLPLD's lambda_0 on the
+# paper's tuning tasks, next to the two reference arms. 1M env steps, 5 seeds:
+# 3 tasks x 6 arms x 5 seeds = 90 runs, one GPU each (packing gave no speedup
+# in the Phase 0 pilot). The estimator block (fisher-weighted at the chosen
+# lambda_0, 15 runs) is a separate sweep, written once lambda_0 is picked.
+#
+#   python3 slurm/launch.py plan   slurm/sweeps/phase1.toml
+#   python3 slurm/launch.py submit slurm/sweeps/phase1.toml
+#   python analyze_sweep.py slurm/sweeps/phase1.toml --ref baseline \
+#       --compare fisher-score-0.25:gpld
+name = "phase1"
+account = "prj-02-llm-reasoning-kalathil"
+qos = "standard"
+exclude = ["dgx009"]   # 2026-12-17: numpy import fails there (bad /scratch view)
+time = "06:00:00"      # pilot: ~3.7 h per 1M-env-step run on an H200
+pack = 1
+cpus_per_run = 24
+mem_per_run_gb = 48
+setup = [
+  "module load Anaconda3/2026.07-1",
+  'eval "$(conda shell.bash hook)"',
+  "conda activate klpld",
+]
+
+tasks = ["dmc_cheetah_run", "dmc_walker_run", "dmc_hopper_stand"]
+seeds = [0, 1, 2, 3, 4]
+
+[wandb]
+project = "klpld"
+entity = "ml-wave"
+
+[env]
+STEPS = 500000       # agent steps = 1M env steps (action repeat 2)
+SAVE_EVERY = 125000  # checkpoints at 250k, 500k, 750k, 1M env steps (~0.6 GB/run)
+# Shared with every penalized arm, as in the paper: rho = 0.5 and
+# lambda(n) = lambda_0 / sqrt(1 + n/1000) (run_arm.sh defaults).
+SAMPLE_FRAC = 0.5
+DECAY_TYPE = "sqrt_time"
+
+[[arms]]
+name = "baseline"
+env = { ARM = "baseline" }
+
+[[arms]]
+name = "gpld"
+env = { ARM = "gpld", POST_LAM = 0.25 }
+
+[[arms]]
+name = "fisher-score-0.0625"
+env = { ARM = "fisher", POST_LAM = 0.0625, FISHER_ESTIMATOR = "score" }
+
+[[arms]]
+name = "fisher-score-0.125"
+env = { ARM = "fisher", POST_LAM = 0.125, FISHER_ESTIMATOR = "score" }
+
+[[arms]]
+name = "fisher-score-0.25"
+env = { ARM = "fisher", POST_LAM = 0.25, FISHER_ESTIMATOR = "score" }
+
+[[arms]]
+name = "fisher-score-0.5"
+env = { ARM = "fisher", POST_LAM = 0.5, FISHER_ESTIMATOR = "score" }
