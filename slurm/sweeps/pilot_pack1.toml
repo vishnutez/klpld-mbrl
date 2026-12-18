@@ -1,0 +1,37 @@
+# Phase 0 timing/memory pilot: 4 arms on walker-run, 100k env steps, seed 0,
+# 1 run(s) per GPU. Compare wall-clock against pilot_pack4 to pick the packing factor.
+name = "pilot_pack1"
+account = "prj-02-llm-reasoning-kalathil"
+qos = "standard"
+time = "02:00:00"
+pack = 1
+cpus_per_run = 24
+mem_per_run_gb = 48
+setup = [
+  "module load Anaconda3/2026.07-1",
+  'eval "$(conda shell.bash hook)"',
+  "conda activate klpld",
+]
+
+tasks = ["dmc_walker_run"]
+seeds = [0]
+
+[env]
+STEPS = 50000        # agent steps; env steps = 2x (action repeat 2)
+SAVE_EVERY = 25000   # one checkpoint mid-run, to measure its size on disk
+
+[[arms]]
+name = "baseline"
+env = { ARM = "baseline" }
+
+[[arms]]
+name = "gpld"
+env = { ARM = "gpld", POST_LAM = 0.25 }
+
+[[arms]]
+name = "fisher-score"
+env = { ARM = "fisher", POST_LAM = 0.125, FISHER_ESTIMATOR = "score" }
+
+[[arms]]
+name = "fisher-weighted"
+env = { ARM = "fisher", POST_LAM = 0.125, FISHER_ESTIMATOR = "weighted" }
