@@ -1,8 +1,10 @@
-# Phase 1 (notes/experiment_plan_klpld.md): choose KLPLD's lambda_0 on the
-# paper's tuning tasks, next to the two reference arms. 1M env steps, 5 seeds:
-# 3 tasks x 6 arms x 5 seeds = 90 runs, one GPU each (packing gave no speedup
-# in the Phase 0 pilot). The estimator block (fisher-weighted at the chosen
-# lambda_0, 15 runs) is a separate sweep, written once lambda_0 is picked.
+# Phase 1 (notes/experiment_plan_klpld.md), reduced: choose KLPLD's lambda_0
+# on walker-run alone, next to the two reference arms. Walker-run is the
+# hardest of the paper's three tuning tasks (A = 0.233) and has GPLD's
+# largest gain among them (1.37x). 1M env steps: 1 task x 6 arms x 3 seeds =
+# 18 runs, one GPU each (packing gave no speedup in the Phase 0 pilot). The
+# estimator block (fisher-weighted at the chosen lambda_0, 3 runs) is a
+# separate sweep, written once lambda_0 is picked.
 #
 #   python3 slurm/launch.py plan   slurm/sweeps/phase1.toml
 #   python3 slurm/launch.py submit slurm/sweeps/phase1.toml
@@ -22,8 +24,8 @@ setup = [
   "conda activate klpld",
 ]
 
-tasks = ["dmc_cheetah_run", "dmc_walker_run", "dmc_hopper_stand"]
-seeds = [0, 1, 2, 3, 4]
+tasks = ["dmc_walker_run"]
+seeds = [0, 1, 2]
 
 [wandb]
 project = "klpld"
