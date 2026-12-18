@@ -135,6 +135,12 @@ def plot(cur, schedule, metric, path, x='borrow'):
             ax.errorbar([c[x] for c in e], [c[metric] for c in e],
                         yerr=[c[f'{metric}_sem'] for c in e], color=COLOR[m], lw=2,
                         marker=MARKER[m], ms=4, capsize=0, label=LABEL[m])
+        # The informative region is near each method's minimum, below the MLE line; heavily
+        # smoothed points (and Dirichlet) run far above it, so clip the y-range there.
+        ref = [c[metric] for c in d if c['T'] == T and c['method'] == 'mle']
+        lo = min(c[metric] for c in d if c['T'] == T)
+        if ref:
+            ax.set_ylim(0.9 * lo, 1.0 * lo + 1.6 * (ref[0] - lo) + 1e-12)
         ax.set_title(f'T = {int(T):,}', fontsize=9)
         if x == 'theta_bar':
             ax.set_xlim(-0.02, 1.02)
