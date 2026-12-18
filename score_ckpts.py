@@ -92,6 +92,8 @@ def collect(args):
       base_config = config
     for name, _, seed, logdir, ckpts in rs:
       for step, ckpt in ckpts:
+        if args.max_step and step > args.max_step:
+          continue
         t0 = time.time()
         load(agent, ckpt)
         driver = embodied.Driver([bind(dmain.make_env, config, 1000 + i) for i in range(1)],
@@ -189,6 +191,9 @@ def main():
   p.add_argument('--episodes', type=int, default=1, help='per checkpoint (collect)')
   p.add_argument('--batches', type=int, default=32, help='report batches to keep (collect)')
   p.add_argument('--seed', type=int, default=0)
+  p.add_argument('--max-step', type=int, default=0,
+                 help='collect only from checkpoints at or below this agent step (0: all), '
+                      'so every run contributes the same checkpoints while some are unfinished')
   args = p.parse_args()
   {'collect': collect, 'score': score}[args.mode](args)
 
