@@ -7,8 +7,11 @@ scored by the Wasserstein-1 distance to P* (observed pairs) and the regret of it
 computed exactly (planning.expected_return) rather than from 10 sampled episodes.
 
 Usage:
-  python -m tabular.online --out OUT --method gpld --schedule per_state --kappa 1 [--seeds 0 1 ...]
-writes <out>/online/<method>__<schedule>__k<kappa>.csv, one row per (seed, refit).
+  python -m tabular.online --out OUT --methods mle sg gpld kl --schedules per_state global \\
+      --kappas 0.316 1 3.16 10 --jobs 112
+runs every (method, schedule, kappa) x seed as one unit (mle once, as const) and writes
+<out>/online/rows/<method>__<schedule>__k<kappa>__s<seed>.csv, one row per refit.
+Finished units are skipped unless --overwrite. Summarise with tabular.analyze_online.
 """
 import tabular  # noqa: F401
 import argparse
@@ -66,38 +69,57 @@ def run_seed(env, W, colours, method, schedule, kappa, seed, steps, probes, opt)
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', required=True)
-    p.add_argument('--method', required=True, choices=est.METHODS)
-    p.add_argument('--schedule', default='per_state', choices=est.SCHEDULES)
-    p.add_argument('--kappa', type=float, default=1.0)
+    p.add_argument('--methods', nargs='+', default=['mle', 'sg', 'gpld', 'kl'], choices=est.METHODS)
+    p.add_argument('--schedules', nargs='+', default=['per_state'], choices=est.SCHEDULES)
+    p.add_argument('--kappas', nargs='+', type=float, default=[1.0])
     p.add_argument('--seeds', nargs='+', type=int, default=list(range(20)))
     p.add_argument('--steps', type=int, default=131_072)
     p.add_argument('--probes', type=int, default=0, help='probe refits for theta-bar (gpld, kl); 0 = skip')
     p.add_argument('--reward-seed', type=int, default=0)
     p.add_argument('--jobs', type=int, default=1)
+    p.add_argument('--overwrite', action='store_true')
     args = p.parse_args()
 
     env = VarGaus(reward_seed=args.reward_seed)
     W = circle_graph(env.S)
     colours = greedy_colouring(W)
     opt = expected_return(env.P, env.R, policy_iteration(env.P, env.R, env.gamma)[0])
-    jobs = [(env, W, colours, args.method, args.schedule, args.kappa, s, args.steps, args.probes, opt)
-            for s in args.seeds]
+    rows_dir = pathlib.Path(args.out) / 'online' / 'rows'
+    rows_dir.mkdir(parents=True, exist_ok=True)
+    configs = []
+    for m in args.methods:
+        if m == 'mle':
+            configs.append((m, 'const', 0.0))
+        else:
+            configs += [(m, sch, k) for sch in args.schedules for k in args.kappas]
+    cost = {'kl': 0, 'gpld': 1, 'sg': 2, 'dirichlet': 3, 'mle': 4}
+    units = []
+    for m, sch, k in sorted(configs, key=lambda c: cost[c[0]]):
+        for sd in args.seeds:
+            f = rows_dir / f'{m}__{sch}__k{k:g}__s{sd}.csv'
+            if args.overwrite or not f.exists():
+                units.append((f, (env, W, colours, m, sch, k, sd, args.steps, args.probes, opt)))
+    print(f'{len(units)} units ({len(configs)} configs x {len(args.seeds)} seeds, finished ones skipped); '
+          f'optimal return {opt:.1f}', flush=True)
     if args.jobs > 1:
-        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import ProcessPoolExecutor, as_completed
         with ProcessPoolExecutor(args.jobs) as ex:
-            results = list(ex.map(_star, jobs))
+            futs = {ex.submit(_star, j): f for f, j in units}
+            for fu in as_completed(futs):
+                _write(futs[fu], fu.result())
     else:
-        results = [_star(j) for j in jobs]
-    rows = [r for res in results for r in res]
-    f = pathlib.Path(args.out) / 'online' / f'{args.method}__{args.schedule}__k{args.kappa:g}.csv'
-    f.parent.mkdir(parents=True, exist_ok=True)
+        for f, j in units:
+            _write(f, _star(j))
+
+
+def _write(f, rows):
     tmp = f.with_suffix('.tmp')
     with open(tmp, 'w', newline='') as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
     os.replace(tmp, f)
-    print(f'{f}: {len(rows)} rows; optimal return {opt:.1f}')
+    print(f'{f.stem} done, {sum(r["fit_s"] for r in rows):.0f}s fitting', flush=True)
 
 
 def _star(j):
