@@ -175,8 +175,9 @@ class SummarizeArrays:
   logs stay writable without changing what report() hands back to analysis.
   """
 
-  def __init__(self, output):
+  def __init__(self, output, videos=False):
     self.output = output
+    self.videos = videos   # pass any 4-D array through (WandBOutput converts it)
 
   def __call__(self, summaries):
     out = []
@@ -186,7 +187,8 @@ class SummarizeArrays:
         continue
       value = np.asarray(value)
       loggable = value.ndim == 0 or (
-          value.dtype == np.uint8 and value.ndim in (3, 4))
+          value.dtype == np.uint8 and value.ndim in (3, 4)) or (
+          self.videos and value.ndim == 4)
       if loggable:
         out.append((step, name, value))
       elif value.size:
@@ -243,9 +245,13 @@ def make_logger(config):
 
   # Strict sinks cannot serialise the arrays report() returns; summarise for
   # them rather than crashing (scope) or silently dropping (jsonl).
+  # WandBOutput reads any 2-D or 3-D array as an image and asserts on its shape,
+  # so the per-sample open-loop arrays crash it at the first write.
   outputs = [
       SummarizeArrays(o) if isinstance(
-          o, (elements.logger.JSONLOutput, elements.logger.ScopeOutput)) else o
+          o, (elements.logger.JSONLOutput, elements.logger.ScopeOutput)) else
+      SummarizeArrays(o, videos=True) if isinstance(
+          o, elements.logger.WandBOutput) else o
       for o in outputs]
 
   logger = elements.Logger(step, outputs, multiplier)
