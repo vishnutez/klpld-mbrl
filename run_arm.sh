@@ -32,6 +32,7 @@ PLATFORM="${PLATFORM:-cuda}"
 COMPUTE_DTYPE="${COMPUTE_DTYPE:-bfloat16}"
 PREALLOC="${PREALLOC:-True}"
 DRY_RUN="${DRY_RUN:-0}"
+EXTRA_ARGS="${EXTRA_ARGS:-}"     # appended verbatim to the dreamerv3.main command
 
 # ---- shared penalty knobs ----------------------------------------------------
 # Posterior head only is the protocol default: the published comparators are all
@@ -192,7 +193,8 @@ for seed in $SEEDS; do
     --jax.platform "${PLATFORM}"
     --jax.compute_dtype "${COMPUTE_DTYPE}"
     --jax.prealloc "${PREALLOC}"
-    ${ARM_ARGS})
+    ${ARM_ARGS}
+    ${EXTRA_ARGS})
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '%q ' "${CMD[@]}"; echo; continue
   fi
