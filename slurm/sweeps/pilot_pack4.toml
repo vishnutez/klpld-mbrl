@@ -1,5 +1,6 @@
-# Phase 0 timing/memory pilot: 4 arms on walker-run, 100k env steps, seed 0,
-# 4 run(s) per GPU. Compare wall-clock against pilot_pack1 to pick the packing factor.
+# Phase 0 timing/memory pilot: our two fisher arms on walker-run, 100k env
+# steps. GPLD costs the same per step and the baseline less, so the fisher
+# arms bound both. Compare against the other pack setting to pick the packing.
 name = "pilot_pack4"
 account = "prj-02-llm-reasoning-kalathil"
 qos = "standard"
@@ -14,19 +15,11 @@ setup = [
 ]
 
 tasks = ["dmc_walker_run"]
-seeds = [0]
+seeds = [0, 1]
 
 [env]
 STEPS = 50000        # agent steps; env steps = 2x (action repeat 2)
 SAVE_EVERY = 25000   # one checkpoint mid-run, to measure its size on disk
-
-[[arms]]
-name = "baseline"
-env = { ARM = "baseline" }
-
-[[arms]]
-name = "gpld"
-env = { ARM = "gpld", POST_LAM = 0.25 }
 
 [[arms]]
 name = "fisher-score"
