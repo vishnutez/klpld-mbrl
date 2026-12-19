@@ -426,6 +426,21 @@ class Agent(embodied.jax.Agent):
       metrics.update(self.dyn.penalty_probe(
           entries[1]['deter'], outs['tokens'], probe))
 
+    # Branch comparison (branch_wm.py): posterior and prior logits, latent
+    # features and the exact posterior penalties at fixed held-out points.
+    dump = int(self.config.get('report_dump', 0))
+    if dump:
+      dd, dt = self.dyn._probe_points(entries[1]['deter'], outs['tokens'], dump)
+      metrics['dump/post_logit'] = self.dyn._log_probs(
+          self.dyn._post_logits(dd, dt)).astype(f32)
+      metrics['dump/prior_logit'] = self.dyn._log_probs(
+          self.dyn._prior(dd)).astype(f32)
+      metrics['dump/deter'] = dd.astype(f32)
+      metrics['dump/tokens'] = dt.astype(f32)
+      for kind in ('gp', 'fisher'):
+        metrics[f'dump/pen_{kind}'] = self.dyn.penalty_value(
+            sg(dd), sg(dt), 'post', kind)
+
     # Parameter-gradient agreement of the exact GP and Fisher penalties
     # (score_ckpts.py penalties --grads). Off by default; second order.
     gprobe = int(self.config.get('report_gradprobe', 0))
