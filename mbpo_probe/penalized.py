@@ -1,0 +1,133 @@
+"""MBRL-Lib GaussianMLP with a smoothness penalty on the state block of its input.
+
+Plugged in through the Hydra config (`dynamics_model._target_`), so MBRL-Lib is unmodified.
+The model's input is the normalized [obs, action] and its output the mean and log-variance
+of [next_obs - obs, reward]; the penalty is taken with respect to the first `ds` inputs
+(the normalized state) of the first `ds` mean outputs (the predicted state change), on a
+fraction `pen_frac` of each model batch, per ensemble member.
+
+kind
+  none          no penalty (still logs the monitors)
+  gp_hutch      GPLD's MBPO port (ICLR App. P): ||J_mu^T eps||^2, eps Rademacher, one probe
+  gp_exact      ||J_mu||_F^2, exact
+  fisher_exact  sum_i ||d mu_i/d s||^2 / sg(sigma_i^2), exact (mean part of the Gaussian
+                Fisher trace; the weights are stop-gradient so the penalty cannot be lowered
+                by inflating the predicted variance)
+
+loss = NLL + lam(n) * pen, lam(n) = lam0 / sqrt(1 + n / c), n = model gradient updates.
+pen follows the NLL's convention: mean over points, summed over ensemble members.
+
+The exact Jacobian is propagated forward through the MLP (ds columns at a time), which is
+exact, differentiable and costs about ds forward passes of the hidden layers.
+"""
+import csv
+import math
+import os
+from typing import Optional
+
+import torch
+import torch.nn.functional as F
+
+from mbrl.models import GaussianMLP
+
+
+def _silu_grad(z):
+  s = torch.sigmoid(z)
+  return s * (1 + z * (1 - s))
+
+
+class PenalizedGaussianMLP(GaussianMLP):
+
+  def __init__(self, *args, pen_kind: str = 'none', pen_lam0: float = 0.0,
+               pen_c: float = 1000.0, pen_frac: float = 0.5, obs_size: int = 0,
+               pen_log: Optional[str] = None, pen_log_every: int = 250, **kwargs):
+    super().__init__(*args, **kwargs)
+    assert pen_kind in ('none', 'gp_hutch', 'gp_exact', 'fisher_exact'), pen_kind
+    self.pen_kind, self.pen_lam0, self.pen_c = pen_kind, pen_lam0, pen_c
+    self.pen_frac, self.ds = pen_frac, obs_size
+    self.pen_log, self.pen_log_every = pen_log, pen_log_every
+    self.n_updates = 0
+    self._acc = {}
+
+  # ---------------------------------------------------------------- Jacobian
+  def _layers(self):
+    lins = [seq[0] for seq in self.hidden_layers] + [self.mean_and_logvar]
+    return [(l.weight, l.bias) for l in lins]
+
+  def exact_jacobian(self, x):
+    """x [E, B, Id] -> J [E, B, ds_in, ds_out] (d mean_state / d input_state), logvar of
+    the state outputs [E, B, ds]."""
+    ds = self.ds
+    layers = self._layers()
+    h, T = x, None
+    for i, (W, b) in enumerate(layers):
+      pre = torch.baddbmm(b, h, W)
+      if T is None:                                 # d pre / d s = W[:ds] per point
+        dpre = W[:, None, :ds, :].expand(-1, x.shape[1], -1, -1)
+      else:
+        dpre = torch.einsum('ebdh,ehk->ebdk', T, W)
+      if i < len(layers) - 1:
+        h = F.silu(pre)
+        T = dpre * _silu_grad(pre)[:, :, None, :]
+      else:
+        out = pre
+        J = dpre[..., :ds]
+    lv = out[..., self.out_size:]
+    lv = self.max_logvar - F.softplus(self.max_logvar - lv)
+    lv = self.min_logvar + F.softplus(lv - self.min_logvar)
+    return J, lv[..., :ds]
+
+  def _penalty(self, x):
+    """x [E, b, Id] -> (pen scalar used in the loss, monitors dict)."""
+    kind = self.pen_kind
+    if kind == 'gp_hutch':
+      x = x.detach().requires_grad_(True)
+      mean, _ = self.forward(x, use_propagation=False)
+      eps = torch.randint(0, 2, mean[..., :self.ds].shape, device=x.device) * 2.0 - 1.0
+      g, = torch.autograd.grad((mean[..., :self.ds] * eps).sum(), x, create_graph=True)
+      pen = (g[..., :self.ds] ** 2).sum(-1).mean(1).sum()
+      return pen
+    J, lv = self.exact_jacobian(x)
+    sq = (J ** 2).sum(2)                             # [E, b, ds_out]
+    if kind == 'gp_exact':
+      return sq.sum(-1).mean(1).sum()
+    if kind == 'fisher_exact':
+      return (sq * torch.exp(-lv.detach())).sum(-1).mean(1).sum()
+    raise ValueError(kind)
+
+  @torch.no_grad()
+  def _monitors(self, x):
+    J, lv = self.exact_jacobian(x)
+    sq = (J ** 2).sum(2)
+    gp = sq.sum(-1).mean().item()                    # per member, per point
+    fi = (sq * torch.exp(-lv)).sum(-1).mean().item()
+    return dict(gp=gp, fisher=fi, logvar_mean=lv.mean().item(),
+                logvar_min=lv.min().item())
+
+  # -------------------------------------------------------------------- loss
+  def lam(self):
+    return self.pen_lam0 / math.sqrt(1.0 + self.n_updates / self.pen_c)
+
+  def loss(self, model_in, target=None):
+    nll, meta = super().loss(model_in, target)
+    if not (self.training and torch.is_grad_enabled()):
+      return nll, meta
+    x = model_in if model_in.ndim == 3 else model_in.unsqueeze(0)
+    nb = max(1, int(round(self.pen_frac * x.shape[1])))
+    xp = x[:, :nb]
+    total, pen_val = nll, float('nan')
+    if self.pen_kind != 'none' and self.pen_lam0 > 0:
+      pen = self._penalty(xp)
+      total = nll + self.lam() * pen
+      pen_val = pen.item() if self.n_updates % self.pen_log_every == 0 else pen_val
+    if self.pen_log and self.n_updates % self.pen_log_every == 0:
+      row = dict(update=self.n_updates, lam=self.lam(), nll=nll.item() / len(self),
+                 pen=pen_val, **self._monitors(xp))
+      new = not os.path.exists(self.pen_log)
+      with open(self.pen_log, 'a', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=list(row))
+        if new:
+          w.writeheader()
+        w.writerow(row)
+    self.n_updates += 1
+    return total, meta
