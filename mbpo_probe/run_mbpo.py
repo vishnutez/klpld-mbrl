@@ -63,7 +63,8 @@ def main():
                                formatter_class=argparse.RawDescriptionHelpFormatter)
   ap.add_argument('--env', default='hopper', choices=list(OVERRIDES))
   ap.add_argument('--kind', default='none',
-                  choices=['none', 'gp_hutch', 'gp_exact', 'fisher_exact'])
+                  choices=['none', 'gp_hutch', 'gp_exact', 'fisher_exact', 'fisher_joint',
+                           'fisher_full'])
   ap.add_argument('--lam0', type=float, default=0.0)
   ap.add_argument('--c', type=float, default=1000.0)
   ap.add_argument('--frac', type=float, default=0.5)

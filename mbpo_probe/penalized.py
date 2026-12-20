@@ -13,6 +13,10 @@ kind
   fisher_exact  sum_i ||d mu_i/d s||^2 / sg(sigma_i^2), exact (mean part of the Gaussian
                 Fisher trace; the weights are stop-gradient so the penalty cannot be lowered
                 by inflating the predicted variance)
+  fisher_joint  sum_i ||d mu_i/d s||^2 / sigma_i^2, gradient reaches sigma (with the NLL this
+                sets sigma^2 ~ r^2 + k*lam*||J_i||^2, so the penalty saturates at sharp spots)
+  fisher_full   fisher_joint + 1/2 sum_i ||d log sigma_i^2 / d s||^2: the full Fisher trace of
+                the Gaussian, i.e. KL-smoothness of the whole predictive distribution
 
 loss = NLL + lam(n) * pen, lam(n) = lam0 / sqrt(1 + n / c), n = model gradient updates.
 pen follows the NLL's convention: mean over points, summed over ensemble members.
@@ -42,7 +46,8 @@ class PenalizedGaussianMLP(GaussianMLP):
                pen_c: float = 1000.0, pen_frac: float = 0.5, obs_size: int = 0,
                pen_log: Optional[str] = None, pen_log_every: int = 250, **kwargs):
     super().__init__(*args, **kwargs)
-    assert pen_kind in ('none', 'gp_hutch', 'gp_exact', 'fisher_exact'), pen_kind
+    assert pen_kind in ('none', 'gp_hutch', 'gp_exact', 'fisher_exact', 'fisher_joint',
+                        'fisher_full'), pen_kind
     self.pen_kind, self.pen_lam0, self.pen_c = pen_kind, pen_lam0, pen_c
     self.pen_frac, self.ds = pen_frac, obs_size
     self.pen_log, self.pen_log_every = pen_log, pen_log_every
@@ -54,9 +59,10 @@ class PenalizedGaussianMLP(GaussianMLP):
     lins = [seq[0] for seq in self.hidden_layers] + [self.mean_and_logvar]
     return [(l.weight, l.bias) for l in lins]
 
-  def exact_jacobian(self, x):
+  def exact_jacobian(self, x, with_logvar=False):
     """x [E, B, Id] -> J [E, B, ds_in, ds_out] (d mean_state / d input_state), logvar of
-    the state outputs [E, B, ds]."""
+    the state outputs [E, B, ds]; with_logvar also returns d logvar_state / d input_state
+    [E, B, ds_in, ds_out] (through the soft log-variance bounds)."""
     ds = self.ds
     layers = self._layers()
     h, T = x, None
@@ -72,10 +78,14 @@ class PenalizedGaussianMLP(GaussianMLP):
       else:
         out = pre
         J = dpre[..., :ds]
-    lv = out[..., self.out_size:]
-    lv = self.max_logvar - F.softplus(self.max_logvar - lv)
-    lv = self.min_logvar + F.softplus(lv - self.min_logvar)
-    return J, lv[..., :ds]
+        Jraw = dpre[..., self.out_size:self.out_size + ds]
+    raw = out[..., self.out_size:]
+    lv1 = self.max_logvar - F.softplus(self.max_logvar - raw)
+    lv = self.min_logvar + F.softplus(lv1 - self.min_logvar)
+    if not with_logvar:
+      return J, lv[..., :ds]
+    dlv = (torch.sigmoid(self.max_logvar - raw) * torch.sigmoid(lv1 - self.min_logvar))[..., :ds]
+    return J, lv[..., :ds], Jraw * dlv[:, :, None, :]
 
   def _penalty(self, x):
     """x [E, b, Id] -> (pen scalar used in the loss, monitors dict)."""
@@ -87,8 +97,15 @@ class PenalizedGaussianMLP(GaussianMLP):
       g, = torch.autograd.grad((mean[..., :self.ds] * eps).sum(), x, create_graph=True)
       pen = (g[..., :self.ds] ** 2).sum(-1).mean(1).sum()
       return pen
+    if kind == 'fisher_full':
+      J, lv, Jl = self.exact_jacobian(x, with_logvar=True)
+      mean_part = ((J ** 2).sum(2) * torch.exp(-lv)).sum(-1)
+      var_part = 0.5 * (Jl ** 2).sum(2).sum(-1)
+      return (mean_part + var_part).mean(1).sum()
     J, lv = self.exact_jacobian(x)
     sq = (J ** 2).sum(2)                             # [E, b, ds_out]
+    if kind == 'fisher_joint':
+      return (sq * torch.exp(-lv)).sum(-1).mean(1).sum()
     if kind == 'gp_exact':
       return sq.sum(-1).mean(1).sum()
     if kind == 'fisher_exact':
