@@ -22,7 +22,8 @@ import torch
 warnings.filterwarnings('ignore', category=DeprecationWarning)
 
 OVERRIDES = {'hopper': 'mbpo_hopper', 'walker2d': 'mbpo_walker', 'ant': 'mbpo_ant',
-             'halfcheetah': 'mbpo_halfcheetah', 'inv_pendulum': 'mbpo_inv_pendulum'}
+             'halfcheetah': 'mbpo_halfcheetah', 'inv_pendulum': 'mbpo_inv_pendulum',
+             'pusher': 'mbpo_pusher'}
 
 
 def action_space(low, high, shape):
