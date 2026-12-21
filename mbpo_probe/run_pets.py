@@ -55,6 +55,19 @@ def _patch_halfcheetah():
                                     Box(-np.inf, np.inf, (18,), np.float64), render_mode)
       utils.EzPickle.__init__(self)
 
+    # MBRL-Lib takes prev_qpos = np.copy(self.data.qpos.flat), which with current numpy and
+    # mujoco is a view of qpos: the forward velocity (obs[0], the reward) is then always 0.
+    def step(self, action):
+      self.prev_qpos = np.array(self.data.qpos, copy=True)
+      self.do_simulation(action, self.frame_skip)
+      ob = self._get_obs()
+      return ob, HalfCheetahEnv.get_reward(ob, action), False, False, {}
+
+    def reset_model(self):
+      ob = super().reset_model()
+      self.prev_qpos = np.array(self.data.qpos, copy=True)
+      return ob
+
   mbrl.env.mujoco_envs.HalfCheetahEnv = Env
 
 
