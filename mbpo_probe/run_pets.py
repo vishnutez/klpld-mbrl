@@ -1,0 +1,195 @@
+"""Run MBRL-Lib's PETS (CEM planning over the Gaussian ensemble, 20 particles, trajectory
+sampling) with the dynamics model swapped for PenalizedGaussianMLP (penalized.py), at a
+fixed penalty weight (c = 1e30, so lambda = lam0 throughout).
+
+HalfCheetah and Hopper use MBRL-Lib's own PETS overrides. MBRL-Lib has none for Walker2d or
+Ant; those reuse the Hopper PETS settings (learned rewards, termination function, model and
+CEM settings) with the env and termination of MBRL-Lib's MBPO overrides.
+
+Besides MBRL-Lib's results.csv (episode return per episode), it logs the model's one-step
+error on every real transition *before* the model trains on it: model_err.npz holds, per
+episode, the squared error of the elite-mean prediction per target dim, the mean r^2/sigma^2,
+and the variance of the targets in the buffer so far (for normalization).
+
+  python -m mbpo_probe.run_pets --env halfcheetah --kind fisher_full --lam0 1e-5 --seed 0 \
+      --out ../runs/pets/halfcheetah/fisher_full_1e-5__s0
+"""
+import argparse
+import pathlib
+import time
+import warnings
+
+import numpy as np
+import omegaconf
+import torch
+
+warnings.filterwarnings('ignore')
+OVERRIDES = {'halfcheetah': ('pets_halfcheetah', {}),
+             'hopper': ('pets_hopper', {}),
+             'walker2d': ('pets_hopper', {'env': 'gym___Walker2d-v4', 'term_fn': 'walker2d',
+                                          'num_steps': 300000}),
+             'ant': ('pets_hopper', {'env': 'ant_truncated_obs', 'num_steps': 300000})}
+CEM = {'_target_': 'mbrl.planning.CEMOptimizer',
+       'num_iterations': '${overrides.cem_num_iters}',
+       'elite_ratio': '${overrides.cem_elite_ratio}',
+       'population_size': '${overrides.cem_population_size}',
+       'alpha': '${overrides.cem_alpha}', 'lower_bound': '???', 'upper_bound': '???',
+       'return_mean_elites': True, 'device': '${device}',
+       'clipped_normal': '${overrides.cem_clipped_normal}'}
+
+
+def _patch_halfcheetah():
+  """The pip wheel of MBRL-Lib omits the PETS HalfCheetah model file; use a copy of it
+  (mbpo_probe/assets/half_cheetah.xml, from the MBRL-Lib repository)."""
+  import mbrl.env.mujoco_envs
+  from gymnasium import utils
+  from gymnasium.envs.mujoco import mujoco_env
+  from gymnasium.spaces import Box
+  from mbrl.env.pets_halfcheetah import HalfCheetahEnv
+  asset = pathlib.Path(__file__).parent / 'assets' / 'half_cheetah.xml'
+
+  class Env(HalfCheetahEnv):
+    def __init__(self, render_mode=None):
+      self.prev_qpos = None
+      mujoco_env.MujocoEnv.__init__(self, str(asset), 5,
+                                    Box(-np.inf, np.inf, (18,), np.float64), render_mode)
+      utils.EzPickle.__init__(self)
+
+  mbrl.env.mujoco_envs.HalfCheetahEnv = Env
+
+
+def build_cfg(args):
+  import mbrl
+  conf = pathlib.Path(mbrl.__file__).parent / 'examples' / 'conf'
+  L = lambda p: omegaconf.OmegaConf.load(conf / p)
+  main = L('main.yaml')
+  for k in ('defaults', 'hydra'):
+    main.pop(k, None)
+  dm = L('dynamics_model/gaussian_mlp_ensemble.yaml')
+  dm._target_ = 'mbpo_probe.penalized.PenalizedGaussianMLP'
+  dm._recursive_ = False
+  dm.pen_kind, dm.pen_lam0, dm.pen_c, dm.pen_frac = args.kind, args.lam0, 1e30, 0.5
+  dm.pen_log = str(pathlib.Path(args.out).resolve() / 'penalty.csv')
+  dm.pen_log_every = 500
+  name, extra = OVERRIDES[args.env]
+  ov = L(f'overrides/{name}.yaml')
+  for k, v in extra.items():
+    ov[k] = v
+  cfg = omegaconf.OmegaConf.merge(main, {'algorithm': L('algorithm/pets.yaml'),
+                                         'dynamics_model': dm, 'overrides': ov,
+                                         'action_optimizer': CEM})
+  # Hydra 1.3 instantiates nested targets; the agent sets the CEM bounds and builds it itself.
+  cfg.algorithm.agent._recursive_ = False
+  cfg.seed, cfg.device = args.seed, 'cuda:0' if torch.cuda.is_available() else 'cpu'
+  cfg.experiment = 'klpld'
+  if args.num_steps:
+    cfg.overrides.num_steps = args.num_steps
+  return cfg
+
+
+def train(env, term_fn, reward_fn, cfg, out):
+  """mbrl.algorithms.pets.train, plus the pre-training one-step error of each transition."""
+  import mbrl.constants
+  import mbrl.models
+  import mbrl.planning
+  import mbrl.util
+  import mbrl.util.common
+  obs_shape, act_shape = env.observation_space.shape, env.action_space.shape
+  rng = np.random.default_rng(seed=cfg.seed)
+  gen = torch.Generator(device=cfg.device)
+  gen.manual_seed(cfg.seed)
+  logger = mbrl.util.Logger(out)
+  logger.register_group(mbrl.constants.RESULTS_LOG_NAME, mbrl.constants.EVAL_LOG_FORMAT,
+                        color='green')
+  dyn = mbrl.util.common.create_one_dim_tr_model(cfg, obs_shape, act_shape)
+  buf = mbrl.util.common.create_replay_buffer(cfg, obs_shape, act_shape, rng=rng,
+                                              obs_type=np.double, action_type=np.double,
+                                              reward_type=np.double)
+  mbrl.util.common.rollout_agent_trajectories(env, cfg.algorithm.initial_exploration_steps,
+                                              mbrl.planning.RandomAgent(env), {},
+                                              replay_buffer=buf)
+  model_env = mbrl.models.ModelEnv(env, dyn, term_fn, reward_fn, generator=gen)
+  trainer = mbrl.models.ModelTrainer(dyn, optim_lr=cfg.overrides.model_lr,
+                                     weight_decay=cfg.overrides.model_wd, logger=logger)
+  agent = mbrl.planning.create_trajectory_optim_agent_for_model(
+      model_env, cfg.algorithm.agent, num_particles=cfg.algorithm.num_particles)
+  gm, nodelta = dyn.model, list(dyn.no_delta_list)
+
+  def target(o, o2):
+    t = o2 - o
+    t[nodelta] = o2[nodelta]
+    return t
+
+  def predict(o, a):
+    x = dyn._get_model_input(o[None], a[None])
+    with torch.no_grad():
+      m, lv = gm.forward(x[None].expand(len(gm), -1, -1).contiguous(), use_propagation=False)
+    el = list(gm.elite_models) if gm.elite_models is not None else list(range(len(gm)))
+    m, v = m[el, 0, :len(o)], torch.exp(lv[el, 0, :len(o)])
+    return m.cpu().numpy(), v.cpu().numpy()
+
+  T0 = time.time()
+  log = dict(env_step=[], ret=[], sqerr=[], z2=[], tvar=[])
+  steps, best = 0, -np.inf
+  while steps < cfg.overrides.num_steps:
+    obs, _ = env.reset()
+    agent.reset()
+    done, ret, se, z2 = False, 0.0, [], []
+    while not done:
+      if steps % cfg.algorithm.freq_train_model == 0:
+        mbrl.util.common.train_model_and_save_model_and_data(dyn, trainer, cfg.overrides, buf,
+                                                            work_dir=None)
+        print(f'step {steps}: model trained ({time.time() - T0:.0f} s)', flush=True)
+      nxt, r, term, trunc, _ = mbrl.util.common.step_env_and_add_to_buffer(env, obs, agent, {},
+                                                                          buf)
+      m, v = predict(obs, buf.action[(buf.cur_idx - 1) % buf.capacity])
+      t = target(obs, nxt)
+      se.append((m.mean(0) - t) ** 2)
+      z2.append(float((((m - t) ** 2) / v).mean()))
+      obs, ret, steps, done = nxt, ret + r, steps + 1, term or trunc
+    logger.log_data(mbrl.constants.RESULTS_LOG_NAME, {'env_step': steps, 'episode_reward': ret})
+    n = buf.num_stored
+    T = buf.next_obs[:n] - buf.obs[:n]
+    T[:, nodelta] = buf.next_obs[:n][:, nodelta]
+    for k, x in (('env_step', steps), ('ret', ret), ('sqerr', np.mean(se, 0)),
+                 ('z2', np.mean(z2)), ('tvar', T.var(0))):
+      log[k].append(x)
+    np.savez(pathlib.Path(out) / 'model_err.npz', **{k: np.array(x) for k, x in log.items()})
+    best = max(best, ret)
+    print(f'step {steps} return {ret:.1f} one-step err (norm) '
+          f'{np.mean(log["sqerr"][-1] / np.maximum(log["tvar"][-1], 1e-8)):.4f} '
+          f'z2 {log["z2"][-1]:.2f}', flush=True)
+  return best
+
+
+def main():
+  ap = argparse.ArgumentParser(description=__doc__,
+                               formatter_class=argparse.RawDescriptionHelpFormatter)
+  ap.add_argument('--env', default='halfcheetah', choices=list(OVERRIDES))
+  ap.add_argument('--kind', default='none',
+                  choices=['none', 'gp_exact', 'fisher_exact', 'fisher_joint', 'fisher_full'])
+  ap.add_argument('--lam0', type=float, default=0.0)
+  ap.add_argument('--seed', type=int, default=0)
+  ap.add_argument('--out', required=True)
+  ap.add_argument('--num-steps', type=int, default=0, help='override run length (tests)')
+  args = ap.parse_args()
+  out = pathlib.Path(args.out)
+  out.mkdir(parents=True, exist_ok=True)
+  (out / 'penalty.csv').unlink(missing_ok=True)
+  import mbrl.util
+  _patch_halfcheetah()
+  cfg = build_cfg(args)
+  env, term_fn, reward_fn = mbrl.util.create_handler(cfg).make_env(cfg)
+  env.reset(seed=args.seed)
+  cfg.dynamics_model.obs_size = int(env.observation_space.shape[0])
+  omegaconf.OmegaConf.save(cfg, out / 'config.yaml')
+  np.random.seed(args.seed)
+  torch.manual_seed(args.seed)
+  t0 = time.time()
+  best = train(env, term_fn, reward_fn, cfg, str(out))
+  (out / 'DONE').write_text(f'best {best}\nseconds {time.time() - t0:.0f}\n')
+  print(f'done: best {best:.1f} in {(time.time() - t0) / 3600:.2f} h', flush=True)
+
+
+if __name__ == '__main__':
+  main()
