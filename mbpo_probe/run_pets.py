@@ -1,6 +1,7 @@
 """Run MBRL-Lib's PETS (CEM planning over the Gaussian ensemble, 20 particles, trajectory
-sampling) with the dynamics model swapped for PenalizedGaussianMLP (penalized.py), at a
-fixed penalty weight (c = 1e30, so lambda = lam0 throughout).
+sampling) with the dynamics model swapped for PenalizedGaussianMLP (penalized.py). The
+penalty weight is fixed (lambda = lam0 throughout), or with --decay data follows the tabular
+shrinkage weight lam0 * c / (c + N), N = transitions in the buffer at each refit.
 
 HalfCheetah and Hopper use MBRL-Lib's own PETS overrides. MBRL-Lib has none for Walker2d or
 Ant; those reuse the Hopper PETS settings (learned rewards, termination function, model and
@@ -81,7 +82,11 @@ def build_cfg(args):
   dm = L('dynamics_model/gaussian_mlp_ensemble.yaml')
   dm._target_ = 'mbpo_probe.penalized.PenalizedGaussianMLP'
   dm._recursive_ = False
-  dm.pen_kind, dm.pen_lam0, dm.pen_c, dm.pen_frac = args.kind, args.lam0, 1e30, 0.5
+  dm.pen_kind, dm.pen_lam0, dm.pen_frac = args.kind, args.lam0, 0.5
+  if args.decay == 'data':     # lam = lam0 * c / (c + N), N = transitions in the buffer
+    dm.pen_decay, dm.pen_c = 'data', args.c
+  else:                        # fixed: lam = lam0 throughout
+    dm.pen_c = 1e30
   dm.pen_log = str(pathlib.Path(args.out).resolve() / 'penalty.csv')
   dm.pen_log_every = 500
   name, extra = OVERRIDES[args.env]
@@ -150,6 +155,7 @@ def train(env, term_fn, reward_fn, cfg, out):
     done, ret, se, z2 = False, 0.0, [], []
     while not done:
       if steps % cfg.algorithm.freq_train_model == 0:
+        gm.pen_ndata = buf.num_stored
         mbrl.util.common.train_model_and_save_model_and_data(dyn, trainer, cfg.overrides, buf,
                                                             work_dir=None)
         print(f'step {steps}: model trained ({time.time() - T0:.0f} s)', flush=True)
@@ -184,6 +190,8 @@ def main():
   ap.add_argument('--lam0', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--out', required=True)
+  ap.add_argument('--decay', default='none', choices=['none', 'data'])
+  ap.add_argument('--c', type=float, default=30000.0, help="pseudo-count for --decay data")
   ap.add_argument('--num-steps', type=int, default=0, help='override run length (tests)')
   args = ap.parse_args()
   out = pathlib.Path(args.out)

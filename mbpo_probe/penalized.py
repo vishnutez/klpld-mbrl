@@ -44,14 +44,18 @@ class PenalizedGaussianMLP(GaussianMLP):
 
   def __init__(self, *args, pen_kind: str = 'none', pen_lam0: float = 0.0,
                pen_c: float = 1000.0, pen_frac: float = 0.5, obs_size: int = 0,
-               pen_log: Optional[str] = None, pen_log_every: int = 250, **kwargs):
+               pen_log: Optional[str] = None, pen_log_every: int = 250,
+               pen_decay: str = 'updates', **kwargs):
     super().__init__(*args, **kwargs)
+    assert pen_decay in ('updates', 'data'), pen_decay
     assert pen_kind in ('none', 'gp_hutch', 'gp_exact', 'fisher_exact', 'fisher_joint',
                         'fisher_full'), pen_kind
     self.pen_kind, self.pen_lam0, self.pen_c = pen_kind, pen_lam0, pen_c
     self.pen_frac, self.ds = pen_frac, obs_size
     self.pen_log, self.pen_log_every = pen_log, pen_log_every
     self.n_updates = 0
+    self.pen_decay = pen_decay
+    self.pen_ndata = 0          # transitions in the training data; set by the caller ('data')
     self._acc = {}
 
   # ---------------------------------------------------------------- Jacobian
@@ -123,6 +127,11 @@ class PenalizedGaussianMLP(GaussianMLP):
 
   # -------------------------------------------------------------------- loss
   def lam(self):
+    """'updates': GPLD's lam0 / sqrt(1 + updates / c). 'data': the tabular shrinkage weight
+    lam0 * c / (c + N), N = transitions in the training data and c the prior's strength in
+    samples (NLL summed over data + an unweighted smoothness prior, divided by N)."""
+    if self.pen_decay == 'data':
+      return self.pen_lam0 * self.pen_c / (self.pen_c + self.pen_ndata)
     return self.pen_lam0 / math.sqrt(1.0 + self.n_updates / self.pen_c)
 
   def loss(self, model_in, target=None):
