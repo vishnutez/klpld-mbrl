@@ -6,6 +6,7 @@ shrinkage weight lam0 * c / (c + N), N = transitions in the buffer at each refit
 HalfCheetah and Hopper use MBRL-Lib's own PETS overrides. MBRL-Lib has none for Walker2d or
 Ant; those reuse the Hopper PETS settings (learned rewards, termination function, model and
 CEM settings) with the env and termination of MBRL-Lib's MBPO overrides.
+Ant also takes the model-training schedule of the HalfCheetah override.
 
 Besides MBRL-Lib's results.csv (episode return per episode), it logs the model's one-step
 error on every real transition *before* the model trains on it: model_err.npz holds, per
@@ -35,7 +36,11 @@ OVERRIDES = {'halfcheetah': ('pets_halfcheetah', {}),
              'hopper': ('pets_hopper', {}),
              'walker2d': ('pets_hopper', {'env': 'gym___Walker2d-v4', 'term_fn': 'walker2d',
                                           'num_steps': 300000}),
-             'ant': ('pets_hopper', {'env': 'ant_truncated_obs', 'num_steps': 300000})}
+             # Ant: the Hopper schedule (refit every 250 steps for 25 epochs) takes ~6 days for
+             # 300k steps; use the HalfCheetah schedule (every 1000 steps, 12 epochs).
+             'ant': ('pets_hopper', {'env': 'ant_truncated_obs', 'num_steps': 300000,
+                                     'freq_train_model': 1000, 'num_epochs_train_model': 12,
+                                     'patience': 12})}
 CEM = {'_target_': 'mbrl.planning.CEMOptimizer',
        'num_iterations': '${overrides.cem_num_iters}',
        'elite_ratio': '${overrides.cem_elite_ratio}',
