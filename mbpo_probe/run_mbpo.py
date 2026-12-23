@@ -62,6 +62,10 @@ def build_cfg(args):
   # plain config; Hydra 1.3 instantiates nested targets, so build the same plain object.
   cfg.algorithm.agent.action_space._target_ = 'mbpo_probe.run_mbpo.action_space'
   cfg.algorithm.agent.action_space._convert_ = 'all'
+  # MBRL-Lib's mbpo_halfcheetah still names the mujoco-py HalfCheetah-v2, which gymnasium no
+  # longer has; v4 has the same observation, reward and dynamics on the mujoco bindings.
+  if cfg.overrides.env == 'gym___HalfCheetah-v2':
+    cfg.overrides.env = 'gym___HalfCheetah-v4'
   cfg.seed, cfg.device = args.seed, 'cuda:0' if torch.cuda.is_available() else 'cpu'
   cfg.experiment = 'klpld'
   if args.num_steps:
