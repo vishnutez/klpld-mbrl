@@ -12,10 +12,16 @@ error on every real transition *before* the model trains on it: model_err.npz ho
 episode, the squared error of the elite-mean prediction per target dim, the mean r^2/sigma^2,
 and the variance of the targets in the buffer so far (for normalization).
 
+Runs checkpoint (out/ckpt.pt: model, optimizer, buffer, logs, RNG states) at the end of an
+episode at most every --ckpt-min minutes, and resume from it when restarted with the same
+--out, so a run can span several SLURM jobs. The checkpoint is removed when the run is done.
+
   python -m mbpo_probe.run_pets --env halfcheetah --kind fisher_full --lam0 1e-5 --seed 0 \
       --out ../runs/pets/halfcheetah/fisher_full_1e-5__s0
 """
 import argparse
+import csv
+import os
 import pathlib
 import time
 import warnings
@@ -105,30 +111,73 @@ def build_cfg(args):
   return cfg
 
 
-def train(env, term_fn, reward_fn, cfg, out):
-  """mbrl.algorithms.pets.train, plus the pre-training one-step error of each transition."""
+def _restore_csv(out, steps, n_updates):
+  """Before resuming: keep results.csv rows up to the checkpoint (returned, to be re-logged),
+  move model_train.csv aside (appending to model_train.prev.csv), and drop penalty.csv rows
+  written after the checkpoint."""
+  out = pathlib.Path(out)
+  rows = []
+  if (out / 'results.csv').exists():
+    with open(out / 'results.csv') as f:
+      rows = [r for r in csv.DictReader(f) if int(float(r['env_step'])) <= steps]
+  if (out / 'model_train.csv').exists():
+    with open(out / 'model_train.prev.csv', 'a') as f:
+      f.write((out / 'model_train.csv').read_text())
+    (out / 'model_train.csv').unlink()
+  pen = out / 'penalty.csv'
+  if pen.exists():
+    lines = pen.read_text().splitlines(keepends=True)
+    keep = lines[:1] + [l for l in lines[1:] if int(float(l.split(',')[0])) < n_updates]
+    pen.write_text(''.join(keep))
+  return rows
+
+
+def train(env, term_fn, reward_fn, cfg, out, ckpt_min=30.0):
+  """mbrl.algorithms.pets.train, plus the pre-training one-step error of each transition,
+  with checkpoint and resume at episode boundaries."""
   import mbrl.constants
   import mbrl.models
   import mbrl.planning
   import mbrl.util
   import mbrl.util.common
   obs_shape, act_shape = env.observation_space.shape, env.action_space.shape
-  rng = np.random.default_rng(seed=cfg.seed)
+  ck = pathlib.Path(out) / 'ckpt.pt'
+  st = torch.load(ck, map_location=cfg.device, weights_only=False) if ck.exists() else None
   gen = torch.Generator(device=cfg.device)
   gen.manual_seed(cfg.seed)
+  old_rows = _restore_csv(out, st['steps'], st['dyn'].model.n_updates) if st else []
   logger = mbrl.util.Logger(out)
   logger.register_group(mbrl.constants.RESULTS_LOG_NAME, mbrl.constants.EVAL_LOG_FORMAT,
                         color='green')
-  dyn = mbrl.util.common.create_one_dim_tr_model(cfg, obs_shape, act_shape)
-  buf = mbrl.util.common.create_replay_buffer(cfg, obs_shape, act_shape, rng=rng,
-                                              obs_type=np.double, action_type=np.double,
-                                              reward_type=np.double)
-  mbrl.util.common.rollout_agent_trajectories(env, cfg.algorithm.initial_exploration_steps,
-                                              mbrl.planning.RandomAgent(env), {},
-                                              replay_buffer=buf)
+  for r in old_rows:
+    logger.log_data(mbrl.constants.RESULTS_LOG_NAME,
+                    {'env_step': int(float(r['env_step'])),
+                     'episode_reward': float(r['episode_reward'])})
+  if st:
+    dyn, buf = st['dyn'], st['buf']
+    gen.set_state(st['gen'].cpu())
+    np.random.set_state(st['np'])
+    torch.set_rng_state(st['torch'].cpu())
+    if st['cuda'] is not None and torch.cuda.is_available():
+      torch.cuda.set_rng_state_all([x.cpu() for x in st['cuda']])
+    env.unwrapped.np_random = st['env_rng']
+    print(f"resumed from {ck} at step {st['steps']} ({buf.num_stored} transitions, "
+          f"{dyn.model.n_updates} updates)", flush=True)
+  else:
+    rng = np.random.default_rng(seed=cfg.seed)
+    dyn = mbrl.util.common.create_one_dim_tr_model(cfg, obs_shape, act_shape)
+    buf = mbrl.util.common.create_replay_buffer(cfg, obs_shape, act_shape, rng=rng,
+                                                obs_type=np.double, action_type=np.double,
+                                                reward_type=np.double)
+    mbrl.util.common.rollout_agent_trajectories(env, cfg.algorithm.initial_exploration_steps,
+                                                mbrl.planning.RandomAgent(env), {},
+                                                replay_buffer=buf)
   model_env = mbrl.models.ModelEnv(env, dyn, term_fn, reward_fn, generator=gen)
   trainer = mbrl.models.ModelTrainer(dyn, optim_lr=cfg.overrides.model_lr,
                                      weight_decay=cfg.overrides.model_wd, logger=logger)
+  if st:
+    trainer.optimizer.load_state_dict(st['opt'])
+    trainer._train_iteration = st['it']
   agent = mbrl.planning.create_trajectory_optim_agent_for_model(
       model_env, cfg.algorithm.agent, num_particles=cfg.algorithm.num_particles)
   gm, nodelta = dyn.model, list(dyn.no_delta_list)
@@ -146,9 +195,24 @@ def train(env, term_fn, reward_fn, cfg, out):
     m, v = m[el, 0, :len(o)], torch.exp(lv[el, 0, :len(o)])
     return m.cpu().numpy(), v.cpu().numpy()
 
-  T0 = time.time()
-  log = dict(env_step=[], ret=[], sqerr=[], z2=[], tvar=[])
-  steps, best = 0, -np.inf
+  def save():
+    tmp = ck.with_suffix('.tmp')
+    torch.save(dict(dyn=dyn, buf=buf, opt=trainer.optimizer.state_dict(),
+                    it=trainer._train_iteration, gen=gen.get_state(), log=log, steps=steps,
+                    best=best, elapsed=time.time() - T0, np=np.random.get_state(),
+                    torch=torch.get_rng_state(),
+                    cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                    env_rng=env.unwrapped.np_random), tmp)
+    os.replace(tmp, ck)
+
+  if st:
+    T0 = time.time() - st['elapsed']
+    log, steps, best = st['log'], st['steps'], st['best']
+  else:
+    T0 = time.time()
+    log = dict(env_step=[], ret=[], sqerr=[], z2=[], tvar=[])
+    steps, best = 0, -np.inf
+  last_ck = time.time()
   while steps < cfg.overrides.num_steps:
     obs, _ = env.reset()
     agent.reset()
@@ -178,6 +242,10 @@ def train(env, term_fn, reward_fn, cfg, out):
     print(f'step {steps} return {ret:.1f} one-step err (norm) '
           f'{np.mean(log["sqerr"][-1] / np.maximum(log["tvar"][-1], 1e-8)):.4f} '
           f'z2 {log["z2"][-1]:.2f}', flush=True)
+    if steps < cfg.overrides.num_steps and time.time() - last_ck >= 60 * ckpt_min:
+      save()
+      last_ck = time.time()
+      print(f'step {steps}: checkpoint saved', flush=True)
   return best
 
 
@@ -193,10 +261,16 @@ def main():
   ap.add_argument('--decay', default='none', choices=['none', 'data'])
   ap.add_argument('--c', type=float, default=30000.0, help="pseudo-count for --decay data")
   ap.add_argument('--num-steps', type=int, default=0, help='override run length (tests)')
+  ap.add_argument('--ckpt-min', type=float, default=30.0,
+                  help='minimum minutes between checkpoints (taken at episode ends)')
   args = ap.parse_args()
   out = pathlib.Path(args.out)
   out.mkdir(parents=True, exist_ok=True)
-  (out / 'penalty.csv').unlink(missing_ok=True)
+  if (out / 'DONE').exists():
+    print(f'{out} is done; nothing to do', flush=True)
+    return
+  if not (out / 'ckpt.pt').exists():     # fresh start
+    (out / 'penalty.csv').unlink(missing_ok=True)
   import mbrl.util
   _patch_halfcheetah()
   cfg = build_cfg(args)
@@ -207,7 +281,8 @@ def main():
   np.random.seed(args.seed)
   torch.manual_seed(args.seed)
   t0 = time.time()
-  best = train(env, term_fn, reward_fn, cfg, str(out))
+  best = train(env, term_fn, reward_fn, cfg, str(out), args.ckpt_min)
+  (out / 'ckpt.pt').unlink(missing_ok=True)
   (out / 'DONE').write_text(f'best {best}\nseconds {time.time() - t0:.0f}\n')
   print(f'done: best {best:.1f} in {(time.time() - t0) / 3600:.2f} h', flush=True)
 
