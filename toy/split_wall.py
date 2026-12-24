@@ -31,6 +31,8 @@ so near x the penalty totals lambda |J|^2 / h once per state, the tabular KL bal
   dens_true         N = expected kernel count from the true density, h = true h (--ref)
   kde_true          N = kernel count sum_j K(x, x_j) over the training inputs, h = true h
   kde_est           N = kernel count, h = learning-curve h, kernel-averaged
+  kde_sig           N = kernel count, h = in-sample sigma^2 of the first-pass model (fixed)
+  kde_fexact        fisher_exact (the live model's sigma^2, stop-gradient) times w = 1 / N_kde
   kde_cnt           N = kernel count, h from the count itself: the kernel-averaged held-out
                     squared residual s(x) ~ h(x) + A / N(x); A per dim by a trimmed global
                     regression of s on 1/N (hard points are the trimmed outliers), then
@@ -186,11 +188,15 @@ def run(args):
     split.train_members(m, x, yy, m_mask, steps, batch, rng=rng)
     return m
 
+  split_half_model, var_in = [None], [None]
+
   def measure_all():
     m_full = fit('none', 0.0, y, mask)
+    var_in[0] = split.predict_members(m_full, x)[1].mean(0)   # in-sample sigma^2, [n, out]
     split.fit_sigma_heldout(m_full, x, y, mask, args.sigma_steps, batch, rng=rng,
                              min_logvar=args.sigma_min_logvar)
     m_half = fit('none', 0.0, y, mask_half)
+    split_half_model[0] = m_half
     split.fit_sigma_heldout(m_half, x, y, mask_half, args.sigma_steps, batch, rng=rng,
                              min_logvar=args.sigma_min_logvar)
     # smooth e(x), h(x): one NLL on both ensembles' held-out squared residuals
@@ -229,25 +235,50 @@ def run(args):
     return dict(e=e, h=h, w=e / h / h)
 
   t0 = time.time()
-  dens_kind = args.kind in ('dens_true', 'kde_true', 'kde_est', 'kde_cnt')
+  dens_kind = args.kind in ('dens_true', 'kde_true', 'kde_est', 'kde_cnt', 'kde_sig',
+                            'kde_fexact')
   weighted = (args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
               or args.kind.startswith('oracle') or dens_kind)
   if weighted or args.kind == 'none':
     m_full, curve, dis, net = measure_all()
     orc = oracle(m_full) if args.ref else None
+  if args.dump and orc is not None:                 # per-point arrays for analyze_h.py
+    s_full = split.heldout_sq_resid(m_full, x, y, mask)
+    n_kde, _ = kernel_sums(x, x, args.bw)
+    s_half = split.heldout_sq_resid(split_half_model[0], x, y, mask_half)
+    reach = X[:, 0] + DT * (X[:, 1] + DT * (2 * X[:, 2] - 3 * np.sin(4 * X[:, 0])
+                                          * np.cos(1.5 * X[:, 1]) - 0.5 * X[:, 1]))
+    # Jacobian of each member's mean w.r.t. the state inputs (normalized), central differences
+    eps, jac = 1e-3, []
+    for k in range(2):
+      dx = torch.zeros_like(x)
+      dx[:, k] = eps
+      mp, _ = split.predict_members(m_full, x + dx)
+      mm, _ = split.predict_members(m_full, x - dx)
+      jac.append((mp - mm) / (2 * eps))              # [M, n, out]
+    jac = torch.stack(jac, -1)                       # [M, n, out, state]
+    c = lambda t: t.cpu().numpy()
+    J_mem = c((jac ** 2).sum(-1).mean(0))            # mean over members of |J_d|^2, [n, out]
+    J_ens = c((jac.mean(0) ** 2).sum(-1))            # |mean J_d|^2
+    pathlib.Path(args.out).mkdir(parents=True, exist_ok=True)
+    np.savez(pathlib.Path(args.out) / 'points.npz', X=X, Y=Y, hit=hit, reach=reach, xn=c(x),
+             s_full=c(s_full), s_half=c(s_half), n_kde=c(n_kde), half=half,
+             h_true=c(orc['h']), e_true=c(orc['e']), noise_var=sn ** 2, n=args.n,
+             J_mem=J_mem, J_ens=J_ens, var_in=c(var_in[0]))
   if dens_kind:
     # counts: kernel sum over the training inputs, or its expectation from the true density
     n_kde, h_kde = kernel_sums(x, x, args.bw, curve['h'])
     vol = (2 * np.pi) ** 1.5 * args.bw ** 3 * float(np.prod(sx))   # kernel mass, raw units
     n_true = T(density(X[:, 0], args.n) * vol)
-    N = {'dens_true': n_true, 'kde_true': n_kde, 'kde_est': n_kde, 'kde_cnt': n_kde}[args.kind]
+    N = n_true if args.kind == 'dens_true' else n_kde
     if args.kind == 'kde_cnt':
       s_full = split.heldout_sq_resid(m_full, x, y, mask)
       _, s_bar = kernel_sums(x, x, args.bw, s_full)
       h_cnt, A = count_h(s_bar, n_kde.clamp(min=1.0), floor)
       out['count_A'] = A.cpu().numpy().tolist()
     h = {'dens_true': orc['h'] if orc else None, 'kde_true': orc['h'] if orc else None,
-         'kde_est': h_kde, 'kde_cnt': h_cnt if args.kind == 'kde_cnt' else None}[args.kind]
+         'kde_est': h_kde, 'kde_cnt': h_cnt if args.kind == 'kde_cnt' else None,
+         'kde_sig': var_in[0], 'kde_fexact': torch.ones_like(var_in[0])}[args.kind]
     N = N.clamp(min=1.0)[:, None]
     h = h.clamp(min=args.dens_hfloor)
     w = 1.0 / (N * h)
@@ -264,7 +295,8 @@ def run(args):
       out['h_vs_true'] = {c: dict(est=np.median(he[k], 0).tolist(),
                                   true=np.median(ht[k], 0).tolist())
                           for c, k in tr.items() if k.any()}
-    model = fit('fisher_split', args.lam, torch.cat([y, w], 1), mask)
+    pen = 'fisher_exact_w' if args.kind == 'kde_fexact' else 'fisher_split'
+    model = fit(pen, args.lam, torch.cat([y, w], 1), mask)
   elif weighted:
     w = {'fisher_split': curve['w'], 'fisher_split_dis': dis['w'],
          'fisher_h': 1.0 / curve['h'], 'fisher_h_dec': 1.0 / curve['h'],
@@ -355,7 +387,8 @@ def main():
                   choices=['none', 'gp_exact', 'fisher_full', 'fisher_split',
                            'fisher_split_dis', 'fisher_h', 'fisher_h_dec',
                            'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
-                           'dens_true', 'kde_true', 'kde_est', 'kde_cnt'])
+                           'dens_true', 'kde_true', 'kde_est', 'kde_cnt', 'kde_sig',
+                           'kde_fexact'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)
@@ -382,6 +415,7 @@ def main():
   ap.add_argument('--n-eval', type=int, default=100_000, help='dense set for the oracle')
   ap.add_argument('--knn', type=int, default=32, help='neighbours averaged by the oracle')
   ap.add_argument('--bw', type=float, default=0.2, help='kernel bandwidth (normalized inputs)')
+  ap.add_argument('--dump', type=int, default=0, help='1: save per-point arrays (points.npz)')
   ap.add_argument('--dens-hfloor', type=float, default=1e-7,
                   help='absolute floor on h for the density-count arms')
   ap.add_argument('--out', required=True)
