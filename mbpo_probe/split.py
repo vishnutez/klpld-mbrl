@@ -60,10 +60,15 @@ def train_members(model, x, y, mask, steps, batch_size, lr=1e-3, weight_decay=1e
     model.update(x[idx], opt, y[idx])
 
 
-def fit_sigma_heldout(model, x, y, mask, steps, batch_size, lr=1e-3, rng=None):
+def fit_sigma_heldout(model, x, y, mask, steps, batch_size, lr=1e-3, rng=None,
+                      min_logvar=None):
   """Fit each member's log-variance outputs on its held-out points (mask False), with the
-  hidden layers and the mean outputs frozen, so the means do not change."""
+  hidden layers and the mean outputs frozen, so the means do not change. min_logvar, if
+  given, lowers the variance floor for this phase (and after it): the floor then limits
+  only the measurement's resolution, while the means trained under the usual floor."""
   rng = rng if rng is not None else np.random.default_rng()
+  if min_logvar is not None:
+    model.min_logvar.data.fill_(min_logvar)
   last = model.mean_and_logvar
   out = model.out_size
   frozen = [p for p in model.parameters() if p.requires_grad]

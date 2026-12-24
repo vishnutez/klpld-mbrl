@@ -38,6 +38,7 @@ def main(root):
         best[kind] = min(cands)[1]
     base = {c: np.mean([d['test'][c]['err'] for d in runs[(n, 'none', best['none'])]])
             for c in CATS}
+    print(f"  (* = lambda at the edge of its grid)")
     print(f"  {'arm':14s} {'lam':>7s} {'vscore':>8s} " + ' '.join(f'{c:>17s}' for c in CATS))
     for kind, lam in best.items():
       v = runs[(n, kind, lam)]
@@ -49,7 +50,9 @@ def main(root):
                       if len(x) > 1 else 0.0, rel=float(x.mean() / base[c]))
         cells.append(f"{x.mean():.4g} ({x.mean() / base[c]:.2f})")
       val = score(v)
-      print(f'  {kind:14s} {lam:7.0e} {val:8.4g} ' + ' '.join(f'{s:>17s}' for s in cells))
+      grid = sorted({k[2] for k in runs if k[0] == n and k[1] == kind})
+      edge = '*' if kind != 'none' and lam in (grid[0], grid[-1]) else ' '
+      print(f'  {kind:14s} {lam:7.0e}{edge}{val:8.4g} ' + ' '.join(f'{s:>17s}' for s in cells))
       summary.setdefault(str(n), {})[kind] = dict(lam=lam, seeds=len(v), val=float(val),
                                                   test=row)
     v = runs[(n, 'none', best['none'])]

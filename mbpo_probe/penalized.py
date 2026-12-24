@@ -50,7 +50,7 @@ class PenalizedGaussianMLP(GaussianMLP):
   def __init__(self, *args, pen_kind: str = 'none', pen_lam0: float = 0.0,
                pen_c: float = 1000.0, pen_frac: float = 0.5, obs_size: int = 0,
                pen_log: Optional[str] = None, pen_log_every: int = 250,
-               pen_decay: str = 'updates', **kwargs):
+               pen_decay: str = 'updates', nll_beta: float = 0.0, **kwargs):
     super().__init__(*args, **kwargs)
     assert pen_decay in ('updates', 'data'), pen_decay
     assert pen_kind in ('none', 'gp_hutch', 'gp_exact', 'fisher_exact', 'fisher_joint',
@@ -61,6 +61,10 @@ class PenalizedGaussianMLP(GaussianMLP):
     self.n_updates = 0
     self.pen_decay = pen_decay
     self.pen_ndata = 0          # transitions in the training data; set by the caller ('data')
+    # beta-NLL (Seitzer et al., 2022): each element's NLL times sg(sigma^2)^beta. beta = 0 is
+    # MBRL-Lib's NLL; beta = 1 gives the mean plain squared-error gradients, so a small sigma
+    # on easy points no longer takes the weight off hard or sparse ones.
+    self.nll_beta = nll_beta
     self._acc = {}
 
   # ---------------------------------------------------------------- Jacobian
@@ -141,6 +145,19 @@ class PenalizedGaussianMLP(GaussianMLP):
     if self.pen_decay == 'data':
       return self.pen_lam0 * self.pen_c / (self.pen_c + self.pen_ndata)
     return self.pen_lam0 / math.sqrt(1.0 + self.n_updates / self.pen_c)
+
+  def _nll_loss(self, model_in, target):
+    if self.nll_beta == 0.0:
+      return super()._nll_loss(model_in, target)
+    if model_in.ndim == 2:
+      model_in, target = model_in.unsqueeze(0), target.unsqueeze(0)
+    mean, logvar = self.forward(model_in, use_propagation=False)
+    if target.shape[0] != self.num_members:
+      target = target.repeat(self.num_members, 1, 1)
+    el = (mean - target) ** 2 * torch.exp(-logvar) + logvar
+    el = el * torch.exp(logvar.detach() * self.nll_beta)
+    nll = el.mean((1, 2)).sum()
+    return nll + 0.01 * (self.max_logvar.sum() - self.min_logvar.sum())
 
   def eval_score(self, model_in, target=None):
     if self.pen_kind == 'fisher_split' and target is not None:

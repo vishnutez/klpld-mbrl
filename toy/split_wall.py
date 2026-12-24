@@ -37,6 +37,7 @@ from mbpo_probe import split
 from mbpo_probe.penalized import PenalizedGaussianMLP
 
 DT, WALL, REST = 0.1, 1.0, 0.8
+BETA = [0.0]          # beta-NLL exponent for every fit (set from --beta)
 REGIONS = {'sparse': (-1.0, -1 / 3, 0.10), 'dense': (-1 / 3, 1 / 3, 0.60),
            'medium': (1 / 3, 1.0, 0.30)}
 
@@ -81,7 +82,7 @@ def build(kind, lam, device):
       in_size=3, out_size=2, device=device, num_layers=3, ensemble_size=7, hid_size=64,
       deterministic=False, propagation_method=None, learn_logvar_bounds=False,
       activation_fn_cfg={'_target_': 'torch.nn.SiLU'}, pen_kind=kind, pen_lam0=lam,
-      pen_c=1e30, pen_frac=0.5, obs_size=2).to(device)
+      pen_c=1e30, pen_frac=0.5, obs_size=2, nll_beta=BETA[0]).to(device)
 
 
 def run(args):
@@ -92,10 +93,17 @@ def run(args):
   Xt_np, Yt_np, hit_t = sample(args.n_test, np.random.default_rng(10_000 + args.seed),
                                uniform=True)
   mx, sx = X.mean(0), X.std(0)                      # input normalization (training data)
+  # robust target scaling (median, MAD): the wall's jumps must not set the scale, or the
+  # smooth regions' errors sit below the variance floor and e, h lose resolution there
+  my = np.median(Y, 0)
+  sy = 1.4826 * np.median(np.abs(Y - my), 0)
+  if not args.robust_scale:                         # raw targets (MBRL-Lib's convention)
+    my, sy = np.zeros_like(my), np.ones_like(sy)
+  Y, Yt_np = (Y - my) / sy, (Yt_np - my) / sy
   T = lambda a: torch.as_tensor(a, dtype=torch.float32, device=dev)
   x, y, xt = T((X - mx) / sx), T(Y), T((Xt_np - mx) / sx)
   mask = split.fold_mask(args.n, 7, args.heldout, rng)
-  floor = T(args.floor * Y.var(0))
+  floor = T(np.full(Y.shape[1], args.floor))       # hardness floor, in robust target units
   batch = min(256, max(32, args.n // 8))
   steps = max(args.steps, int(args.epochs * np.ceil(mask[0].sum() / batch)))
   out = dict(vars(args), batch=batch, train_steps=steps)
@@ -106,14 +114,18 @@ def run(args):
 
   def fit(kind, lam, yy, m_mask):
     m = build(kind, lam, dev)
+    m.min_logvar.data.fill_(args.min_logvar)          # floor while the means train
+    m.max_logvar.data.fill_(args.max_logvar)
     split.train_members(m, x, yy, m_mask, steps, batch, rng=rng)
     return m
 
   def measure_all():
     m_full = fit('none', 0.0, y, mask)
-    split.fit_sigma_heldout(m_full, x, y, mask, args.sigma_steps, batch, rng=rng)
+    split.fit_sigma_heldout(m_full, x, y, mask, args.sigma_steps, batch, rng=rng,
+                             min_logvar=args.sigma_min_logvar)
     m_half = fit('none', 0.0, y, mask_half)
-    split.fit_sigma_heldout(m_half, x, y, mask_half, args.sigma_steps, batch, rng=rng)
+    split.fit_sigma_heldout(m_half, x, y, mask_half, args.sigma_steps, batch, rng=rng,
+                             min_logvar=args.sigma_min_logvar)
     return (m_full, split.measure_curve(m_full, mask, m_half, mask_half, x, floor, args.alpha),
             split.measure(m_full, x, mask, floor))
 
@@ -123,8 +135,12 @@ def run(args):
     m_full, curve, dis = measure_all()
   if weighted:
     w = {'fisher_split': curve['w'], 'fisher_split_dis': dis['w'],
-         'fisher_h': 1.0 / curve['h'],
-         'fisher_h_dec': (args.c / (args.c + args.n)) / curve['h']}[args.kind]
+         'fisher_h': 1.0 / curve['h'], 'fisher_h_dec': 1.0 / curve['h']}[args.kind]
+    # per-dim median normalization: lambda then sets the typical point's weight and the
+    # estimator only sets the shape across points (comparable lambda grids for all arms)
+    w = w / w.median(0).values.clamp(min=1e-30)
+    if args.kind == 'fisher_h_dec':
+      w = w * (args.c / (args.c + args.n))
     wq = torch.quantile(w, torch.tensor([0.5, 0.9, 0.99, 1.0], device=dev), dim=0)
     out['w_quantiles_per_dim'] = wq.T.cpu().numpy().tolist()
     model = fit('fisher_split', args.lam, torch.cat([y, w], 1), mask)
@@ -133,7 +149,8 @@ def run(args):
   else:
     model = fit(args.kind, args.lam, y, mask)
   mu_t, var_insample = split.predict_members(model, xt)
-  split.fit_sigma_heldout(model, x, y, mask, args.sigma_steps, batch, rng=rng)
+  split.fit_sigma_heldout(model, x, y, mask, args.sigma_steps, batch, rng=rng,
+                             min_logvar=args.sigma_min_logvar)
   _, var_held = split.predict_members(model, xt)
   out['seconds'] = time.time() - t0
 
@@ -152,6 +169,7 @@ def run(args):
   out['test']['all'] = dict(n=len(err), err=float(err.mean()))
   # validation: a fresh draw from the training distribution, for choosing lambda
   Xv, Yv, hit_v = sample(args.n_test, np.random.default_rng(20_000 + args.seed))
+  Yv = (Yv - my) / sy
   mu_v, _ = split.predict_members(model, T((Xv - mx) / sx))
   ev = (((mu_v.mean(0) - T(Yv)) ** 2) / vt).mean(1).cpu().numpy()
   out['val_err'] = float(ev.mean())
@@ -199,10 +217,19 @@ def main():
   ap.add_argument('--alpha', type=float, default=1.0, help='learning-curve exponent')
   ap.add_argument('--c', type=float, default=1000.0, help='pseudo-count for fisher_h_dec')
   ap.add_argument('--sigma-steps', type=int, default=1500)
-  ap.add_argument('--floor', type=float, default=1e-4, help='hardness floor / target var')
+  ap.add_argument('--floor', type=float, default=1e-9,
+                  help='hardness floor, in target units')
+  ap.add_argument('--min-logvar', type=float, default=-10.0, help='floor while means train')
+  ap.add_argument('--sigma-min-logvar', type=float, default=-20.0,
+                  help='floor for the held-out sigma measurement')
+  ap.add_argument('--max-logvar', type=float, default=0.5)
+  ap.add_argument('--robust-scale', type=int, default=0, help='1: MAD-scale targets')
+  ap.add_argument('--beta', type=float, default=0.0, help='beta-NLL exponent (0: plain NLL)')
   ap.add_argument('--n-test', type=int, default=20000)
   ap.add_argument('--out', required=True)
-  run(ap.parse_args())
+  args = ap.parse_args()
+  BETA[0] = args.beta
+  run(args)
 
 
 if __name__ == '__main__':
