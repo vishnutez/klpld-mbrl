@@ -15,7 +15,8 @@ import numpy as np
 CATS = ['sparse', 'dense', 'medium', 'wall']
 KINDS = ['none', 'gp_exact', 'fisher_full', 'fisher_split_dis', 'fisher_split', 'fisher_h',
          'fisher_h_dec', 'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
-         'dens_true', 'kde_true0.3', 'kde_true0.5', 'kde_est0.3', 'kde_est0.5']
+         'dens_true', 'kde_true0.3', 'kde_true0.5', 'kde_est0.3', 'kde_est0.5',
+         'kde_cnt0.3']
 
 
 def main(root):
@@ -23,7 +24,7 @@ def main(root):
   for f in glob.glob(f'{root}/n*/*/metrics.json'):
     d = json.loads(pathlib.Path(f).read_text())
     kind = d['kind']
-    if kind in ('kde_true', 'kde_est'):            # tag the kernel bandwidth
+    if kind in ('kde_true', 'kde_est', 'kde_cnt'):            # tag the kernel bandwidth
       kind = f"{kind}{d['bw']}"
     runs[(d['n'], kind, d['lam'])].append(d)
   ns = sorted({k[0] for k in runs})

@@ -31,6 +31,10 @@ so near x the penalty totals lambda |J|^2 / h once per state, the tabular KL bal
   dens_true         N = expected kernel count from the true density, h = true h (--ref)
   kde_true          N = kernel count sum_j K(x, x_j) over the training inputs, h = true h
   kde_est           N = kernel count, h = learning-curve h, kernel-averaged
+  kde_cnt           N = kernel count, h from the count itself: the kernel-averaged held-out
+                    squared residual s(x) ~ h(x) + A / N(x); A per dim by a trimmed global
+                    regression of s on 1/N (hard points are the trimmed outliers), then
+                    h(x) = s(x) - A / N(x). No half-data ensemble.
 K is Gaussian with bandwidth --bw in normalized input units (K(x, x) = 1).
 
 --noise f adds Gaussian noise (std f times the smooth-target std) to the training targets,
@@ -121,6 +125,23 @@ def kernel_sums(q, ref, bw, vals=None, chunk=256):
   return torch.cat(cnt), (torch.cat(avg) if vals is not None else None)
 
 
+@torch.no_grad()
+def count_h(s_bar, n_cnt, floor, trim=0.2, iters=3):
+  """h(x) = s(x) - A / N(x), with A [out] from a least-squares fit s = h0 + A / N over the
+  points, refit `iters` times on the (1 - trim) of points with the smallest residuals."""
+  u = 1.0 / n_cnt
+  A = torch.zeros(s_bar.shape[1], device=s_bar.device)
+  for j in range(s_bar.shape[1]):
+    keep = torch.ones_like(u, dtype=torch.bool)
+    for _ in range(iters):
+      X = torch.stack([torch.ones_like(u[keep]), u[keep]], 1)
+      coef = torch.linalg.lstsq(X, s_bar[keep, j:j + 1]).solution[:, 0]
+      r = (s_bar[:, j] - coef[0] - coef[1] * u).abs()
+      keep = r <= torch.quantile(r, 1.0 - trim)
+    A[j] = coef[1].clamp(min=0.0)
+  return torch.maximum(s_bar - A * u[:, None], floor), A
+
+
 def build(kind, lam, device):
   return PenalizedGaussianMLP(
       in_size=3, out_size=2, device=device, num_layers=3, ensemble_size=7, hid_size=64,
@@ -208,7 +229,7 @@ def run(args):
     return dict(e=e, h=h, w=e / h / h)
 
   t0 = time.time()
-  dens_kind = args.kind in ('dens_true', 'kde_true', 'kde_est')
+  dens_kind = args.kind in ('dens_true', 'kde_true', 'kde_est', 'kde_cnt')
   weighted = (args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
               or args.kind.startswith('oracle') or dens_kind)
   if weighted or args.kind == 'none':
@@ -219,9 +240,14 @@ def run(args):
     n_kde, h_kde = kernel_sums(x, x, args.bw, curve['h'])
     vol = (2 * np.pi) ** 1.5 * args.bw ** 3 * float(np.prod(sx))   # kernel mass, raw units
     n_true = T(density(X[:, 0], args.n) * vol)
-    N = {'dens_true': n_true, 'kde_true': n_kde, 'kde_est': n_kde}[args.kind]
+    N = {'dens_true': n_true, 'kde_true': n_kde, 'kde_est': n_kde, 'kde_cnt': n_kde}[args.kind]
+    if args.kind == 'kde_cnt':
+      s_full = split.heldout_sq_resid(m_full, x, y, mask)
+      _, s_bar = kernel_sums(x, x, args.bw, s_full)
+      h_cnt, A = count_h(s_bar, n_kde.clamp(min=1.0), floor)
+      out['count_A'] = A.cpu().numpy().tolist()
     h = {'dens_true': orc['h'] if orc else None, 'kde_true': orc['h'] if orc else None,
-         'kde_est': h_kde}[args.kind]
+         'kde_est': h_kde, 'kde_cnt': h_cnt if args.kind == 'kde_cnt' else None}[args.kind]
     N = N.clamp(min=1.0)[:, None]
     h = h.clamp(min=args.dens_hfloor)
     w = 1.0 / (N * h)
@@ -233,6 +259,11 @@ def run(args):
     nk, nt = n_kde.cpu().numpy(), n_true.cpu().numpy()
     out['counts'] = {c: dict(kde=float(np.median(nk[k])), true=float(np.median(nt[k])))
                      for c, k in tr.items() if k.any()}
+    if orc is not None:                              # estimated vs true h, per region and dim
+      he, ht = h.cpu().numpy(), orc['h'].cpu().numpy()
+      out['h_vs_true'] = {c: dict(est=np.median(he[k], 0).tolist(),
+                                  true=np.median(ht[k], 0).tolist())
+                          for c, k in tr.items() if k.any()}
     model = fit('fisher_split', args.lam, torch.cat([y, w], 1), mask)
   elif weighted:
     w = {'fisher_split': curve['w'], 'fisher_split_dis': dis['w'],
@@ -324,7 +355,7 @@ def main():
                   choices=['none', 'gp_exact', 'fisher_full', 'fisher_split',
                            'fisher_split_dis', 'fisher_h', 'fisher_h_dec',
                            'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
-                           'dens_true', 'kde_true', 'kde_est'])
+                           'dens_true', 'kde_true', 'kde_est', 'kde_cnt'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)
