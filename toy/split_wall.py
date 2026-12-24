@@ -181,11 +181,11 @@ def run(args):
   mask_half = np.zeros_like(mask)
   mask_half[:, half] = split.fold_mask(int(half.sum()), 7, args.heldout, rng)
 
-  def fit(kind, lam, yy, m_mask):
+  def fit(kind, lam, yy, m_mask, probs=None):
     m = build(kind, lam, dev)
     m.min_logvar.data.fill_(args.min_logvar)          # floor while the means train
     m.max_logvar.data.fill_(args.max_logvar)
-    split.train_members(m, x, yy, m_mask, steps, batch, rng=rng)
+    split.train_members(m, x, yy, m_mask, steps, batch, rng=rng, probs=probs)
     return m
 
   split_half_model, var_in = [None], [None]
@@ -193,6 +193,10 @@ def run(args):
   def measure_all():
     m_full = fit('none', 0.0, y, mask)
     var_in[0] = split.predict_members(m_full, x)[1].mean(0)   # in-sample sigma^2, [n, out]
+    if args.balance:     # measuring model with density-balanced batches (prob ~ 1 / N_kde)
+      nb, _ = kernel_sums(x, x, args.bw)
+      m_bal = fit('none', 0.0, y, mask, probs=(1.0 / nb.clamp(min=1.0)).cpu().numpy())
+      var_in[0] = split.predict_members(m_bal, x)[1].mean(0)
     split.fit_sigma_heldout(m_full, x, y, mask, args.sigma_steps, batch, rng=rng,
                              min_logvar=args.sigma_min_logvar)
     m_half = fit('none', 0.0, y, mask_half)
@@ -416,6 +420,8 @@ def main():
   ap.add_argument('--knn', type=int, default=32, help='neighbours averaged by the oracle')
   ap.add_argument('--bw', type=float, default=0.2, help='kernel bandwidth (normalized inputs)')
   ap.add_argument('--dump', type=int, default=0, help='1: save per-point arrays (points.npz)')
+  ap.add_argument('--balance', type=int, default=0,
+                  help='1: in-sample sigma^2 from a model trained on density-balanced batches')
   ap.add_argument('--dens-hfloor', type=float, default=1e-7,
                   help='absolute floor on h for the density-count arms')
   ap.add_argument('--out', required=True)

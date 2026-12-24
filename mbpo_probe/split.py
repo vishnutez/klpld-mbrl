@@ -48,13 +48,24 @@ def member_batches(mask, batch_size, rng):
     yield out
 
 
+def weighted_member_batches(mask, batch_size, rng, probs):
+  """Endless [M, B] index batches; member m draws (with replacement) among its points with
+  probability proportional to probs (e.g. 1 / local density, to balance regions)."""
+  pools = [np.flatnonzero(m) for m in mask]
+  ps = [probs[p] / probs[p].sum() for p in pools]
+  while True:
+    yield np.stack([rng.choice(p, batch_size, p=q) for p, q in zip(pools, ps)])
+
+
 def train_members(model, x, y, mask, steps, batch_size, lr=1e-3, weight_decay=1e-5,
-                  rng=None):
+                  rng=None, probs=None):
   """Adam steps of model.update on per-member batches that respect the fold mask.
-  x [n, in], y [n, out(+ds weights)] tensors on the model's device."""
+  x [n, in], y [n, out(+ds weights)] tensors on the model's device. probs (numpy [n]):
+  sample points with these relative probabilities instead of uniform epochs."""
   rng = rng if rng is not None else np.random.default_rng()
   opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-  it = member_batches(mask, batch_size, rng)
+  it = (member_batches(mask, batch_size, rng) if probs is None
+        else weighted_member_batches(mask, batch_size, rng, probs))
   for _ in range(steps):
     idx = torch.as_tensor(next(it), device=x.device)
     model.update(x[idx], opt, y[idx])
