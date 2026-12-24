@@ -20,6 +20,14 @@ penalized pass with fixed per-point weights w (penalty kind fisher_split):
   fisher_h          w = 1/h (learning-curve h): Fisher geometry with the hardness only
   fisher_h_dec      w = c/(c + N) / h: the same with the global data decay
 
+  oracle_split      w = e/h^2 from the true split (needs --ref): err_N(x) is the true squared
+                    error of the unpenalized N-point ensemble, h(x) that of a reference
+                    ensemble trained on --make-ref's large N, plus the noise variance; both
+                    averaged over the k nearest of a dense uniform set; e = err_N - h
+  oracle_h          w = 1/h from the same
+
+--noise f adds Gaussian noise (std f times the smooth-target std) to the training targets,
+so the true h is the noise variance where the model can fit; test targets stay noiseless.
 After training, every arm gets a held-out sigma fit (means unchanged) for calibration.
 Training length is max(--steps, --epochs passes over a member's data).
 
@@ -77,6 +85,22 @@ def density(x, n):
   return n * (frac / width)[region_of(x)] / (4.0 * 2.0)
 
 
+def noise_std(frac):
+  """Absolute noise std per target dim: frac times the smooth targets' std (fixed sample)."""
+  _, Y, hit = sample(200_000, np.random.default_rng(999), uniform=True)
+  return frac * Y[~hit].std(0)
+
+
+@torch.no_grad()
+def knn_mean(q, ref, vals, k, chunk=256):
+  """Mean of vals over the k nearest rows of ref, for each row of q."""
+  out = []
+  for i in range(0, len(q), chunk):
+    idx = torch.cdist(q[i:i + chunk], ref).topk(k, largest=False).indices
+    out.append(vals[idx].mean(1))
+  return torch.cat(out)
+
+
 def build(kind, lam, device):
   return PenalizedGaussianMLP(
       in_size=3, out_size=2, device=device, num_layers=3, ensemble_size=7, hid_size=64,
@@ -90,6 +114,8 @@ def run(args):
   torch.manual_seed(args.seed)
   rng = np.random.default_rng(args.seed)
   X, Y, hit = sample(args.n, rng)
+  sn = noise_std(args.noise)
+  Y = Y + sn * rng.standard_normal(Y.shape)
   Xt_np, Yt_np, hit_t = sample(args.n_test, np.random.default_rng(10_000 + args.seed),
                                uniform=True)
   mx, sx = X.mean(0), X.std(0)                      # input normalization (training data)
@@ -133,14 +159,46 @@ def run(args):
     return (m_full, split.measure_curve(m_full, mask, m_half, mask_half, x, floor, args.alpha),
             split.measure(m_full, x, mask, floor), eh(x))
 
+  if args.make_ref:                                 # reference ensemble on all points
+    m = fit('none', 0.0, y, np.ones_like(mask))
+    pathlib.Path(args.make_ref).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(dict(state=m.state_dict(), mx=mx, sx=sx, noise=args.noise, n=args.n),
+               args.make_ref)
+    print('saved reference', args.make_ref, flush=True)
+    return
+
+  def oracle(m_full):
+    """True e, h at the training points (see the module docstring)."""
+    ref = torch.load(args.ref, map_location=dev, weights_only=False)
+    assert ref['noise'] == args.noise, 'reference trained with another noise level'
+    m_ref = build('none', 0.0, dev)
+    m_ref.load_state_dict(ref['state'])
+    Xe, Ye, _ = sample(args.n_eval, np.random.default_rng(30_000 + args.seed), uniform=True)
+    fe = T(Ye)
+    mu_r, _ = split.predict_members(m_ref, T((Xe - ref['mx']) / ref['sx']))
+    mu_n, _ = split.predict_members(m_full, T((Xe - mx) / sx))
+    nv = T(sn ** 2)
+    h_e = ((mu_r - fe) ** 2).mean(0) + nv
+    err_e = ((mu_n - fe) ** 2).mean(0) + nv
+    xe = T((Xe - mx) / sx)
+    h = knn_mean(x, xe, h_e, args.knn)
+    errn = knn_mean(x, xe, err_e, args.knn)
+    e = (errn - h).clamp(min=0.0)
+    h = torch.maximum(h, floor)
+    return dict(e=e, h=h, w=e / h / h)
+
   t0 = time.time()
-  weighted = args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
+  weighted = (args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
+              or args.kind.startswith('oracle'))
   if weighted or args.kind == 'none':
     m_full, curve, dis, net = measure_all()
+    orc = oracle(m_full) if args.ref else None
   if weighted:
     w = {'fisher_split': curve['w'], 'fisher_split_dis': dis['w'],
          'fisher_h': 1.0 / curve['h'], 'fisher_h_dec': 1.0 / curve['h'],
-         'fisher_split_net': net['w'], 'fisher_h_net': 1.0 / net['h']}[args.kind]
+         'fisher_split_net': net['w'], 'fisher_h_net': 1.0 / net['h'],
+         'oracle_split': orc['w'] if orc else None,
+         'oracle_h': 1.0 / orc['h'] if orc else None}[args.kind]
     # per-dim normalization by the median of the positive weights: lambda then sets the
     # typical point's weight and the estimator only the shape; then clip to
     # [median / wclip, median * wclip] so a few bad estimates cannot take the whole penalty
@@ -193,7 +251,10 @@ def run(args):
       tr[name] = (~hit) & (region_of(X[:, 0]) == r)
     dens = density(X[:, 0], args.n)
     rk = lambda v: np.argsort(np.argsort(v))
-    for name, d in (('train_split', curve), ('train_split_dis', dis), ('train_split_net', net)):
+    splits = [('train_split', curve), ('train_split_dis', dis), ('train_split_net', net)]
+    if orc is not None:
+      splits.append(('train_split_oracle', orc))
+    for name, d in splits:
       neff = (d['h'] / d['e'].clamp(min=1e-30)).mean(1).cpu().numpy()
       hh = (d['h'] / floor).mean(1).cpu().numpy()
       ee = (d['e'] / T(Y.var(0))).mean(1).cpu().numpy()
@@ -201,6 +262,10 @@ def run(args):
                            e_rel=float(np.median(ee[k])), neff=float(np.median(neff[k])),
                            density=float(np.median(dens[k]))) if k.any() else None
                    for c, k in tr.items()}
+      nd = (d['h'] / d['e'].clamp(min=1e-30)).cpu().numpy()   # per dim
+      for c, k in tr.items():
+        if k.any():
+          out[name][c]['neff_per_dim'] = np.median(nd[k], 0).tolist()
       out[name]['spearman_logneff_density_smooth'] = float(
           np.corrcoef(rk(neff[~hit]), rk(dens[~hit]))[0, 1])
   p = pathlib.Path(args.out)
@@ -217,7 +282,7 @@ def main():
   ap.add_argument('--kind', default='none',
                   choices=['none', 'gp_exact', 'fisher_full', 'fisher_split',
                            'fisher_split_dis', 'fisher_h', 'fisher_h_dec',
-                           'fisher_split_net', 'fisher_h_net'])
+                           'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)
@@ -237,6 +302,12 @@ def main():
   ap.add_argument('--robust-scale', type=int, default=0, help='1: MAD-scale targets')
   ap.add_argument('--beta', type=float, default=0.0, help='beta-NLL exponent (0: plain NLL)')
   ap.add_argument('--n-test', type=int, default=20000)
+  ap.add_argument('--noise', type=float, default=0.0,
+                  help='training-target noise std, as a fraction of the smooth-target std')
+  ap.add_argument('--ref', default='', help='reference ensemble (.pt) for the oracle arms')
+  ap.add_argument('--make-ref', default='', help='train on --n points, save here, and exit')
+  ap.add_argument('--n-eval', type=int, default=100_000, help='dense set for the oracle')
+  ap.add_argument('--knn', type=int, default=32, help='neighbours averaged by the oracle')
   ap.add_argument('--out', required=True)
   args = ap.parse_args()
   BETA[0] = args.beta

@@ -14,7 +14,7 @@ import numpy as np
 
 CATS = ['sparse', 'dense', 'medium', 'wall']
 KINDS = ['none', 'gp_exact', 'fisher_full', 'fisher_split_dis', 'fisher_split', 'fisher_h',
-         'fisher_h_dec', 'fisher_split_net', 'fisher_h_net']
+         'fisher_h_dec', 'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h']
 
 
 def main(root):
@@ -56,7 +56,7 @@ def main(root):
       summary.setdefault(str(n), {})[kind] = dict(lam=lam, seeds=len(v), val=float(val),
                                                   test=row)
     v = runs[(n, 'none', best['none'])]
-    for name in ('train_split', 'train_split_dis', 'train_split_net'):
+    for name in ('train_split', 'train_split_dis', 'train_split_net', 'train_split_oracle'):
       if name not in v[0]:
         continue
       diag = {c: {k: float(np.median([d[name][c][k] for d in v if d[name][c]]))
