@@ -30,6 +30,10 @@ Density-count arm (Stage 1 of notes/fisher_split_plan.md, from the toy's kde_sig
               scarce states are not under-fitted into looking hard. Saved to measure_s*.npz.
   fisher_dens fit with sum_i w_i ||d mu_i / d s||^2, w = 1 / (N h) per point and dim, fixed
               (absolute units, no median scaling), riding in the target (pen fisher_split).
+  fisher_cnt  Fisher-full times a tempered, median-normalised count weight per point,
+              w = clip((median N / N)^alpha, 0, wmax) (pen fisher_full_w): typical states keep
+              Fisher-full's strength, dense ones fade, rare ones get up to wmax times more.
+              alpha = 0 is plain Fisher-full through this training path (control).
   python -m mbpo_probe.offline_minari measure --env ant --seed 0
   python -m mbpo_probe.offline_minari fit --env ant --kind fisher_dens --lam 1e-3 --seed 0
 """
@@ -336,6 +340,8 @@ def fit(args):
   tag = args.kind
   if args.kind == 'fisher_dens':
     tag += f'_k{args.kbw}b{args.balance}'
+  if args.kind == 'fisher_cnt':
+    tag += f'_k{args.kbw}a{args.alpha}c{args.wmax:g}'
   out = OUT / env / f'{tag}_{args.lam}__s{args.seed}'
   out.mkdir(parents=True, exist_ok=True)
   (out / 'penalty.csv').unlink(missing_ok=True)
@@ -354,6 +360,16 @@ def fit(args):
     extra = dict(w_quantiles=np.quantile(W, [0.01, 0.5, 0.99], 0).mean(1).tolist(),
                  kbw=args.kbw, balance=args.balance)
     cfg, dyn, trainer = build_model(args, cfgE, ds, da, 'fisher_split', args.lam, out)
+    train_ensemble(dyn, trainer, cfg.overrides, train, args.seed, W=W)
+  elif args.kind == 'fisher_cnt':
+    M = np.load(OUT / env / f'measure_b1_s{args.seed}.npz')
+    Nc = np.maximum(M[f'N{args.kbw}'], 1.0)
+    w = np.clip((np.median(Nc) / Nc) ** args.alpha, 0.0, args.wmax)
+    W = np.repeat(w[:, None], ds, 1)
+    extra = dict(w_quantiles=np.quantile(w, [0.01, 0.1, 0.5, 0.9, 0.99]).tolist(),
+                 w_mean=float(w.mean()), frac_clipped=float((w >= args.wmax).mean()),
+                 kbw=args.kbw, alpha=args.alpha, wmax=args.wmax)
+    cfg, dyn, trainer = build_model(args, cfgE, ds, da, 'fisher_full_w', args.lam, out)
     train_ensemble(dyn, trainer, cfg.overrides, train, args.seed, W=W)
   else:
     cfg, dyn, trainer = build_model(args, cfgE, ds, da, args.kind, args.lam, out)
@@ -435,13 +451,15 @@ def main():
   ap.add_argument('--env', required=True, choices=list(ENVS))
   ap.add_argument('--kind', default='none',
                   choices=['none', 'gp_exact', 'fisher_exact', 'fisher_joint', 'fisher_full',
-                           'fisher_dens'])
+                           'fisher_dens', 'fisher_cnt'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--max-epochs', type=int, default=0)
   ap.add_argument('--balance', type=int, default=1, help='measure: density-balanced resample')
   ap.add_argument('--kbw', type=float, default=1.0,
                   help='kernel bandwidth / median 32nd-neighbour distance (one of 0.5, 1, 2)')
+  ap.add_argument('--alpha', type=float, default=0.5, help='fisher_cnt: count exponent')
+  ap.add_argument('--wmax', type=float, default=10.0, help='fisher_cnt: weight clip')
   ap.add_argument('--hfloor', type=float, default=1e-8, help='fisher_dens: floor on h')
   args = ap.parse_args()
   if args.mode == 'prepare':

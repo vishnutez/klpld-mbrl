@@ -19,6 +19,8 @@ kind
                 the Gaussian, i.e. KL-smoothness of the whole predictive distribution
   fisher_exact_w  fisher_exact times fixed per-point weights w_i(x) (e.g. 1 / N_kde(x)),
                 riding in the target like fisher_split
+  fisher_full_w fisher_full with both parts times fixed per-point weights w_i(x) (e.g. a
+                tempered, median-normalised count weight), riding in the target
   fisher_split  sum_i w_i(x) ||d mu_i/d s||^2 with fixed per-point weights w_i = (e_i/h_i)/h_i
                 from held-out members (see split.py and notes/fisher_split_plan.md): Fisher
                 geometry with the hardness h only, times the per-state shrinkage 1/N_eff = e/h.
@@ -56,7 +58,8 @@ class PenalizedGaussianMLP(GaussianMLP):
     super().__init__(*args, **kwargs)
     assert pen_decay in ('updates', 'data'), pen_decay
     assert pen_kind in ('none', 'gp_hutch', 'gp_exact', 'fisher_exact', 'fisher_joint',
-                        'fisher_full', 'fisher_split', 'fisher_exact_w'), pen_kind
+                        'fisher_full', 'fisher_split', 'fisher_exact_w',
+                        'fisher_full_w'), pen_kind
     self.pen_kind, self.pen_lam0, self.pen_c = pen_kind, pen_lam0, pen_c
     self.pen_frac, self.ds = pen_frac, obs_size
     self.pen_log, self.pen_log_every = pen_log, pen_log_every
@@ -115,11 +118,12 @@ class PenalizedGaussianMLP(GaussianMLP):
       g, = torch.autograd.grad((mean[..., :self.ds] * eps).sum(), x, create_graph=True)
       pen = (g[..., :self.ds] ** 2).sum(-1).mean(1).sum()
       return pen
-    if kind == 'fisher_full':
+    if kind in ('fisher_full', 'fisher_full_w'):
       J, lv, Jl = self.exact_jacobian(x, with_logvar=True)
-      mean_part = ((J ** 2).sum(2) * torch.exp(-lv)).sum(-1)
-      var_part = 0.5 * (Jl ** 2).sum(2).sum(-1)
-      return (mean_part + var_part).mean(1).sum()
+      per = (J ** 2).sum(2) * torch.exp(-lv) + 0.5 * (Jl ** 2).sum(2)   # [E, b, ds_out]
+      if kind == 'fisher_full_w':
+        per = per * w
+      return per.sum(-1).mean(1).sum()
     J, lv = self.exact_jacobian(x)
     sq = (J ** 2).sum(2)                             # [E, b, ds_out]
     if kind == 'fisher_joint':
@@ -164,13 +168,13 @@ class PenalizedGaussianMLP(GaussianMLP):
     return nll + 0.01 * (self.max_logvar.sum() - self.min_logvar.sum())
 
   def eval_score(self, model_in, target=None):
-    if self.pen_kind in ('fisher_split', 'fisher_exact_w') and target is not None:
+    if self.pen_kind in ('fisher_split', 'fisher_exact_w', 'fisher_full_w') and target is not None:
       target = target[..., :-self.ds]
     return super().eval_score(model_in, target)
 
   def loss(self, model_in, target=None):
     w = None
-    if self.pen_kind in ('fisher_split', 'fisher_exact_w'):   # target = [y, w]
+    if self.pen_kind in ('fisher_split', 'fisher_exact_w', 'fisher_full_w'):   # target = [y, w]
       target, w = target[..., :-self.ds], target[..., -self.ds:]
     nll, meta = super().loss(model_in, target)
     if not (self.training and torch.is_grad_enabled()):
