@@ -19,7 +19,8 @@ KINDS = ['none', 'gp_exact', 'fisher_full', 'fisher_split_dis', 'fisher_split', 
          'fisher_h_dec', 'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
          'dens_true', 'kde_true0.3', 'kde_true0.5', 'kde_est0.3', 'kde_est0.5',
          'kde_cnt0.3', 'kde_sig0.3', 'kde_fexact0.3', 'kde_sig0.3b',
-         'kde_true0.3k1', 'kde_sigk0.3b', 'kde_true0.3f', 'kde_sig0.3bm-16.0']
+         'kde_true0.3k1', 'kde_sigk0.3b', 'kde_true0.3f', 'kde_sig0.3bm-16.0',
+         'kde_oob0.3', 'kde_one0.3']
 
 
 def main(root):

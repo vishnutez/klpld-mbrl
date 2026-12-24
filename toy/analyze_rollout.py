@@ -15,7 +15,8 @@ import pathlib
 
 import numpy as np
 
-KINDS = ['gp_exact', 'kde_true0.3', 'kde_true0.3f', 'kde_sig0.3', 'kde_sig0.3b', 'kde_sig0.3bm-16.0']
+KINDS = ['gp_exact', 'kde_true0.3', 'kde_true0.3f', 'kde_sig0.3', 'kde_sig0.3b',
+         'kde_sig0.3bm-16.0', 'kde_oob0.3', 'kde_one0.3']
 PARTS = ['all', 'nowall', 'wall', 'final']
 
 

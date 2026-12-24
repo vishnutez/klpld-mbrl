@@ -32,6 +32,10 @@ so near x the penalty totals lambda |J|^2 / h once per state, the tabular KL bal
   kde_true          N = kernel count sum_j K(x, x_j) over the training inputs, h = true h
   kde_est           N = kernel count, h = learning-curve h, kernel-averaged
   kde_sig           N = kernel count, h = in-sample sigma^2 of the first-pass model (fixed)
+  kde_oob           N = kernel count, h = held-out sigma^2 of the measuring ensemble (members
+                    that did not train on the point; sigma heads fitted on held-out points):
+                    Fisher under the ensemble's predictive spread for new data, ~ h + e
+  kde_one           N = kernel count, h = 1: GP times 1 / N (the count without Fisher)
   kde_sigk          kde_sig with sigma^2 kernel-averaged at bandwidth --hbw (smooth h)
   kde_fexact        fisher_exact (the live model's sigma^2, stop-gradient) times w = 1 / N_kde
   kde_cnt           N = kernel count, h from the count itself: the kernel-averaged held-out
@@ -276,7 +280,7 @@ def run(args):
 
   t0 = time.time()
   dens_kind = args.kind in ('dens_true', 'kde_true', 'kde_est', 'kde_cnt', 'kde_sig',
-                            'kde_sigk', 'kde_fexact')
+                            'kde_sigk', 'kde_fexact', 'kde_oob', 'kde_one')
   weighted = (args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
               or args.kind.startswith('oracle') or dens_kind)
   if weighted or args.kind == 'none':
@@ -304,7 +308,8 @@ def run(args):
     np.savez(pathlib.Path(args.out) / 'points.npz', X=X, Y=Y, hit=hit, reach=reach, xn=c(x),
              s_full=c(s_full), s_half=c(s_half), n_kde=c(n_kde), half=half,
              h_true=c(orc['h']), e_true=c(orc['e']), noise_var=sn ** 2, n=args.n,
-             J_mem=J_mem, J_ens=J_ens, var_in=c(var_in[0]))
+             J_mem=J_mem, J_ens=J_ens, var_in=c(var_in[0]),
+             var_oob=c(split.heldout_var(m_full, x, mask)))
   if dens_kind:
     # counts: kernel sum over the training inputs, or its expectation from the true density
     n_kde, h_kde = kernel_sums(x, x, args.bw, curve['h'])
@@ -321,7 +326,9 @@ def run(args):
          'kde_sig': var_in[0],
          'kde_sigk': kernel_sums(x, x, args.hbw, var_in[0])[1] if args.kind == 'kde_sigk'
          else None,
-         'kde_fexact': torch.ones_like(var_in[0])}[args.kind]
+         'kde_fexact': torch.ones_like(var_in[0]),
+         'kde_oob': split.heldout_var(m_full, x, mask) if args.kind == 'kde_oob' else None,
+         'kde_one': torch.ones_like(var_in[0])}[args.kind]
     N = N.clamp(min=1.0)[:, None]
     h = h.clamp(min=args.dens_hfloor)
     if args.kind == 'kde_true' and args.true_hmin > 0:   # oracle under sigma^2's floor
@@ -443,7 +450,7 @@ def main():
                            'fisher_split_dis', 'fisher_h', 'fisher_h_dec',
                            'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
                            'dens_true', 'kde_true', 'kde_est', 'kde_cnt', 'kde_sig',
-                           'kde_sigk', 'kde_fexact'])
+                           'kde_sigk', 'kde_fexact', 'kde_oob', 'kde_one'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)

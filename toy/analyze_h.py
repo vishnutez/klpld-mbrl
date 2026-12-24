@@ -62,6 +62,8 @@ def main(paths):
       for nm in ('J_mem', 'J_ens'):
         est[nm] = z[nm]
         est[nm + '_k0.1'] = kernel_sums(T(xn), T(xn), 0.1, T(z[nm]))[1].numpy()
+    if 'var_oob' in z:                                # held-out sigma^2 (~ h + e)
+      est['sig_oob'] = z['var_oob']
     if 'var_in' in z:                                 # in-sample sigma^2 of the first pass
       est['sig_in'] = z['var_in']
       for bw in (0.05, 0.1):
