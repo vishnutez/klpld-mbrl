@@ -17,6 +17,11 @@ kind
                 sets sigma^2 ~ r^2 + k*lam*||J_i||^2, so the penalty saturates at sharp spots)
   fisher_full   fisher_joint + 1/2 sum_i ||d log sigma_i^2 / d s||^2: the full Fisher trace of
                 the Gaussian, i.e. KL-smoothness of the whole predictive distribution
+  fisher_split  sum_i w_i(x) ||d mu_i/d s||^2 with fixed per-point weights w_i = (e_i/h_i)/h_i
+                from held-out members (see split.py and notes/fisher_split_plan.md): Fisher
+                geometry with the hardness h only, times the per-state shrinkage 1/N_eff = e/h.
+                The weights ride in the target as `ds` extra columns ([y, w]); they carry no
+                gradient.
 
 loss = NLL + lam(n) * pen, lam(n) = lam0 / sqrt(1 + n / c), n = model gradient updates.
 pen follows the NLL's convention: mean over points, summed over ensemble members.
@@ -49,7 +54,7 @@ class PenalizedGaussianMLP(GaussianMLP):
     super().__init__(*args, **kwargs)
     assert pen_decay in ('updates', 'data'), pen_decay
     assert pen_kind in ('none', 'gp_hutch', 'gp_exact', 'fisher_exact', 'fisher_joint',
-                        'fisher_full'), pen_kind
+                        'fisher_full', 'fisher_split'), pen_kind
     self.pen_kind, self.pen_lam0, self.pen_c = pen_kind, pen_lam0, pen_c
     self.pen_frac, self.ds = pen_frac, obs_size
     self.pen_log, self.pen_log_every = pen_log, pen_log_every
@@ -91,9 +96,12 @@ class PenalizedGaussianMLP(GaussianMLP):
     dlv = (torch.sigmoid(self.max_logvar - raw) * torch.sigmoid(lv1 - self.min_logvar))[..., :ds]
     return J, lv[..., :ds], Jraw * dlv[:, :, None, :]
 
-  def _penalty(self, x):
-    """x [E, b, Id] -> (pen scalar used in the loss, monitors dict)."""
+  def _penalty(self, x, w=None):
+    """x [E, b, Id] (w [E, b, ds] for fisher_split) -> pen scalar used in the loss."""
     kind = self.pen_kind
+    if kind == 'fisher_split':
+      J, _ = self.exact_jacobian(x)
+      return ((J ** 2).sum(2) * w).sum(-1).mean(1).sum()
     if kind == 'gp_hutch':
       x = x.detach().requires_grad_(True)
       mean, _ = self.forward(x, use_propagation=False)
@@ -134,16 +142,26 @@ class PenalizedGaussianMLP(GaussianMLP):
       return self.pen_lam0 * self.pen_c / (self.pen_c + self.pen_ndata)
     return self.pen_lam0 / math.sqrt(1.0 + self.n_updates / self.pen_c)
 
+  def eval_score(self, model_in, target=None):
+    if self.pen_kind == 'fisher_split' and target is not None:
+      target = target[..., :-self.ds]
+    return super().eval_score(model_in, target)
+
   def loss(self, model_in, target=None):
+    w = None
+    if self.pen_kind == 'fisher_split':     # target = [y, w]: split off the weights
+      target, w = target[..., :-self.ds], target[..., -self.ds:]
     nll, meta = super().loss(model_in, target)
     if not (self.training and torch.is_grad_enabled()):
       return nll, meta
     x = model_in if model_in.ndim == 3 else model_in.unsqueeze(0)
     nb = max(1, int(round(self.pen_frac * x.shape[1])))
     xp = x[:, :nb]
+    if w is not None:
+      w = (w if w.ndim == 3 else w.unsqueeze(0))[:, :nb].detach()
     total, pen_val = nll, float('nan')
     if self.pen_kind != 'none' and self.pen_lam0 > 0:
-      pen = self._penalty(xp)
+      pen = self._penalty(xp, w)
       total = nll + self.lam() * pen
       pen_val = pen.item() if self.n_updates % self.pen_log_every == 0 else pen_val
     if self.pen_log and self.n_updates % self.pen_log_every == 0:
