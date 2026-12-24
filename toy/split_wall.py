@@ -106,6 +106,40 @@ def noise_std(frac):
 
 
 @torch.no_grad()
+def rollout_err(model, n, horizon, seed, mx, sx, my, sy, dev):
+  """Open-loop rollouts from training-distribution starts under random actions: the model
+  (ensemble mean, or one random member per step as in PETS/MBPO) is fed its own predictions.
+  Returns the squared state error per step, normalized by the smooth targets' state variance
+  (dims averaged), [horizon, n], for both modes, and which true trajectories hit the wall."""
+  rng = np.random.default_rng(seed)
+  X0, _, _ = sample(n, rng)
+  s_true = X0[:, :2].copy()
+  acts = rng.uniform(-1, 1, (horizon, n, 1))
+  sv = torch.as_tensor(np.stack([X0[:, 0], X0[:, 1]], 1).var(0), dtype=torch.float32,
+                       device=dev)                              # state variance of the starts
+  T = lambda a: torch.as_tensor(a, dtype=torch.float32, device=dev)
+  s_mean, s_ts = T(s_true), T(s_true)
+  pick = rng.integers(0, model.num_members, (horizon, n))
+  err_m, err_ts, ever_hit = [], [], np.zeros(n, bool)
+  for t in range(horizon):
+    s_true, hit = step(s_true, acts[t])
+    ever_hit |= hit
+    out = []
+    for s_cur in (s_mean, s_ts):
+      xin = (torch.cat([s_cur, T(acts[t])], 1) - T(mx)) / T(sx)
+      mu, _ = split.predict_members(model, xin)              # [M, n, 2], scaled targets
+      mu = mu * T(sy) + T(my)
+      out.append(mu)
+    s_mean = s_mean + out[0].mean(0)
+    s_ts = s_ts + out[1][T(pick[t]).long(), torch.arange(n, device=dev)]
+    st = T(s_true)
+    err_m.append((((s_mean - st) ** 2) / sv).mean(1))
+    err_ts.append((((s_ts - st) ** 2) / sv).mean(1))
+  c = lambda l: torch.stack(l).cpu().numpy()
+  return c(err_m), c(err_ts), ever_hit
+
+
+@torch.no_grad()
 def knn_mean(q, ref, vals, k, chunk=256):
   """Mean of vals over the k nearest rows of ref, for each row of q."""
   out = []
@@ -182,9 +216,9 @@ def run(args):
   mask_half = np.zeros_like(mask)
   mask_half[:, half] = split.fold_mask(int(half.sum()), 7, args.heldout, rng)
 
-  def fit(kind, lam, yy, m_mask, probs=None):
+  def fit(kind, lam, yy, m_mask, probs=None, min_logvar=None):
     m = build(kind, lam, dev)
-    m.min_logvar.data.fill_(args.min_logvar)          # floor while the means train
+    m.min_logvar.data.fill_(args.min_logvar if min_logvar is None else min_logvar)          # floor while the means train
     m.max_logvar.data.fill_(args.max_logvar)
     split.train_members(m, x, yy, m_mask, steps, batch, rng=rng, probs=probs)
     return m
@@ -196,7 +230,8 @@ def run(args):
     var_in[0] = split.predict_members(m_full, x)[1].mean(0)   # in-sample sigma^2, [n, out]
     if args.balance:     # measuring model with density-balanced batches (prob ~ 1 / N_kde)
       nb, _ = kernel_sums(x, x, args.bw)
-      m_bal = fit('none', 0.0, y, mask, probs=(1.0 / nb.clamp(min=1.0)).cpu().numpy())
+      m_bal = fit('none', 0.0, y, mask, probs=(1.0 / nb.clamp(min=1.0)).cpu().numpy(),
+                  min_logvar=args.meas_min_logvar)
       var_in[0] = split.predict_members(m_bal, x)[1].mean(0)
     split.fit_sigma_heldout(m_full, x, y, mask, args.sigma_steps, batch, rng=rng,
                              min_logvar=args.sigma_min_logvar)
@@ -289,6 +324,8 @@ def run(args):
          'kde_fexact': torch.ones_like(var_in[0])}[args.kind]
     N = N.clamp(min=1.0)[:, None]
     h = h.clamp(min=args.dens_hfloor)
+    if args.kind == 'kde_true' and args.true_hmin > 0:   # oracle under sigma^2's floor
+      h = h.clamp(min=args.true_hmin)
     w = 1.0 / (N * h)
     wq = torch.quantile(w, torch.tensor([0.01, 0.5, 0.9, 0.99, 1.0], device=dev), dim=0)
     out['w_quantiles_per_dim'] = wq.T.cpu().numpy().tolist()
@@ -355,6 +392,16 @@ def run(args):
   for r, name in enumerate(REGIONS):
     vc[name] = (~hit_v) & (region_of(Xv[:, 0]) == r)
   out['val_cat'] = {c: float(ev[k].mean()) for c, k in vc.items()}
+  # multi-step rollouts: validation starts (for lambda) and test starts, both from the
+  # training distribution; mean over steps of the normalized state error, split by whether
+  # the true trajectory touched the wall
+  if args.horizon > 0:
+    for nm, sd in (('rollout_val', 40_000 + args.seed), ('rollout_test', 50_000 + args.seed)):
+      em, et, eh = rollout_err(model, args.n_roll, args.horizon, sd, mx, sx, my, sy, dev)
+      out[nm] = {mode: dict(all=float(e.mean()), wall=float(e[:, eh].mean()),
+                            nowall=float(e[:, ~eh].mean()), final=float(e[-1].mean()),
+                            per_step=e.mean(1).tolist(), frac_wall=float(eh.mean()))
+                 for mode, e in (('mean', em), ('ts', et))}
 
   # diagnostics of both splits on the training points (unpenalized measurement)
   if weighted or args.kind == 'none':
@@ -423,6 +470,12 @@ def main():
   ap.add_argument('--n-eval', type=int, default=100_000, help='dense set for the oracle')
   ap.add_argument('--knn', type=int, default=32, help='neighbours averaged by the oracle')
   ap.add_argument('--bw', type=float, default=0.2, help='kernel bandwidth (normalized inputs)')
+  ap.add_argument('--horizon', type=int, default=10, help='rollout length (0: none)')
+  ap.add_argument('--n-roll', type=int, default=5000, help='rollout starts')
+  ap.add_argument('--true-hmin', type=float, default=0.0,
+                  help='kde_true: clip the true h from below (e.g. exp(-10), sigma^2 floor)')
+  ap.add_argument('--meas-min-logvar', type=float, default=None,
+                  help='logvar floor of the balanced measuring model (default --min-logvar)')
   ap.add_argument('--hbw', type=float, default=0.1, help='kde_sigk: sigma^2 smoothing bandwidth')
   ap.add_argument('--dump', type=int, default=0, help='1: save per-point arrays (points.npz)')
   ap.add_argument('--balance', type=int, default=0,
