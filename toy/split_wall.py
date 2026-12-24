@@ -26,6 +26,13 @@ penalized pass with fixed per-point weights w (penalty kind fisher_split):
                     averaged over the k nearest of a dense uniform set; e = err_N - h
   oracle_h          w = 1/h from the same
 
+Density-count arms: w = 1 / (N(x) h(x)) in absolute units (no median scaling, fixed floors),
+so near x the penalty totals lambda |J|^2 / h once per state, the tabular KL balance:
+  dens_true         N = expected kernel count from the true density, h = true h (--ref)
+  kde_true          N = kernel count sum_j K(x, x_j) over the training inputs, h = true h
+  kde_est           N = kernel count, h = learning-curve h, kernel-averaged
+K is Gaussian with bandwidth --bw in normalized input units (K(x, x) = 1).
+
 --noise f adds Gaussian noise (std f times the smooth-target std) to the training targets,
 so the true h is the noise variance where the model can fit; test targets stay noiseless.
 After training, every arm gets a held-out sigma fit (means unchanged) for calibration.
@@ -99,6 +106,19 @@ def knn_mean(q, ref, vals, k, chunk=256):
     idx = torch.cdist(q[i:i + chunk], ref).topk(k, largest=False).indices
     out.append(vals[idx].mean(1))
   return torch.cat(out)
+
+
+@torch.no_grad()
+def kernel_sums(q, ref, bw, vals=None, chunk=256):
+  """sum_j K(q_i, ref_j) (and, with vals, the K-weighted mean of vals) for a Gaussian
+  kernel of bandwidth bw with K(x, x) = 1."""
+  cnt, avg = [], []
+  for i in range(0, len(q), chunk):
+    k = torch.exp(-torch.cdist(q[i:i + chunk], ref) ** 2 / (2 * bw * bw))
+    cnt.append(k.sum(1))
+    if vals is not None:
+      avg.append(k @ vals / k.sum(1, keepdim=True))
+  return torch.cat(cnt), (torch.cat(avg) if vals is not None else None)
 
 
 def build(kind, lam, device):
@@ -188,12 +208,33 @@ def run(args):
     return dict(e=e, h=h, w=e / h / h)
 
   t0 = time.time()
+  dens_kind = args.kind in ('dens_true', 'kde_true', 'kde_est')
   weighted = (args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
-              or args.kind.startswith('oracle'))
+              or args.kind.startswith('oracle') or dens_kind)
   if weighted or args.kind == 'none':
     m_full, curve, dis, net = measure_all()
     orc = oracle(m_full) if args.ref else None
-  if weighted:
+  if dens_kind:
+    # counts: kernel sum over the training inputs, or its expectation from the true density
+    n_kde, h_kde = kernel_sums(x, x, args.bw, curve['h'])
+    vol = (2 * np.pi) ** 1.5 * args.bw ** 3 * float(np.prod(sx))   # kernel mass, raw units
+    n_true = T(density(X[:, 0], args.n) * vol)
+    N = {'dens_true': n_true, 'kde_true': n_kde, 'kde_est': n_kde}[args.kind]
+    h = {'dens_true': orc['h'] if orc else None, 'kde_true': orc['h'] if orc else None,
+         'kde_est': h_kde}[args.kind]
+    N = N.clamp(min=1.0)[:, None]
+    h = h.clamp(min=args.dens_hfloor)
+    w = 1.0 / (N * h)
+    wq = torch.quantile(w, torch.tensor([0.01, 0.5, 0.9, 0.99, 1.0], device=dev), dim=0)
+    out['w_quantiles_per_dim'] = wq.T.cpu().numpy().tolist()
+    tr = {'wall': hit}
+    for r, name in enumerate(REGIONS):
+      tr[name] = (~hit) & (region_of(X[:, 0]) == r)
+    nk, nt = n_kde.cpu().numpy(), n_true.cpu().numpy()
+    out['counts'] = {c: dict(kde=float(np.median(nk[k])), true=float(np.median(nt[k])))
+                     for c, k in tr.items() if k.any()}
+    model = fit('fisher_split', args.lam, torch.cat([y, w], 1), mask)
+  elif weighted:
     w = {'fisher_split': curve['w'], 'fisher_split_dis': dis['w'],
          'fisher_h': 1.0 / curve['h'], 'fisher_h_dec': 1.0 / curve['h'],
          'fisher_split_net': net['w'], 'fisher_h_net': 1.0 / net['h'],
@@ -282,7 +323,8 @@ def main():
   ap.add_argument('--kind', default='none',
                   choices=['none', 'gp_exact', 'fisher_full', 'fisher_split',
                            'fisher_split_dis', 'fisher_h', 'fisher_h_dec',
-                           'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h'])
+                           'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
+                           'dens_true', 'kde_true', 'kde_est'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)
@@ -308,6 +350,9 @@ def main():
   ap.add_argument('--make-ref', default='', help='train on --n points, save here, and exit')
   ap.add_argument('--n-eval', type=int, default=100_000, help='dense set for the oracle')
   ap.add_argument('--knn', type=int, default=32, help='neighbours averaged by the oracle')
+  ap.add_argument('--bw', type=float, default=0.2, help='kernel bandwidth (normalized inputs)')
+  ap.add_argument('--dens-hfloor', type=float, default=1e-7,
+                  help='absolute floor on h for the density-count arms')
   ap.add_argument('--out', required=True)
   args = ap.parse_args()
   BETA[0] = args.beta
