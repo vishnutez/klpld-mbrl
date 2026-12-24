@@ -21,6 +21,17 @@ observation, solver warm-start) are flagged and excluded from simulator-based me
 
   python -m mbpo_probe.offline_minari prepare --env ant
   python -m mbpo_probe.offline_minari fit --env ant --kind fisher_joint --lam 1e-5 --seed 0
+
+Density-count arm (Stage 1 of notes/fisher_split_plan.md, from the toy's kde_sig):
+  measure     per (env, seed): kernel count N(x) of the training inputs (Gaussian kernel in
+              normalized (s, a), bandwidth kbw times the median distance to the 32nd
+              neighbour; K(x, x) = 1), and h(x) = in-sample sigma^2 of a measuring model
+              trained on a density-balanced resample of its training split (p ~ 1 / N), so
+              scarce states are not under-fitted into looking hard. Saved to measure_s*.npz.
+  fisher_dens fit with sum_i w_i ||d mu_i / d s||^2, w = 1 / (N h) per point and dim, fixed
+              (absolute units, no median scaling), riding in the target (pen fisher_split).
+  python -m mbpo_probe.offline_minari measure --env ant --seed 0
+  python -m mbpo_probe.offline_minari fit --env ant --kind fisher_dens --lam 1e-3 --seed 0
 """
 import argparse
 import json
@@ -180,13 +191,152 @@ def prepare(env):
   np.save(OUT / env / 'eval.npy', out, allow_pickle=True)
 
 
+def build_model(args, cfgE, ds, da, kind, lam, out):
+  import mbrl.models
+  import mbrl.util.common
+  from mbpo_probe import run_mbpo
+  ns = types.SimpleNamespace(env=cfgE['mbpo'], kind=kind, lam0=lam, c=1e30, decay='updates',
+                             frac=0.5, out=str(out), log_every=500, seed=args.seed,
+                             num_steps=0)
+  cfg = run_mbpo.build_cfg(ns)
+  cfg.dynamics_model.obs_size = ds
+  if args.max_epochs:
+    cfg.overrides.num_epochs_train_model = args.max_epochs
+  dyn = mbrl.util.common.create_one_dim_tr_model(cfg, (ds,), (da,))
+  trainer = mbrl.models.ModelTrainer(dyn, optim_lr=cfg.overrides.model_lr,
+                                     weight_decay=cfg.overrides.model_wd)
+  return cfg, dyn, trainer
+
+
+def train_ensemble(dyn, trainer, ov, train, seed, probs=None, W=None):
+  """MBRL-Lib's train_model_and_save_model_and_data on arrays: shuffled split into train and
+  validation (validation_ratio), bootstrap iterator, early stopping on validation. probs:
+  resample the training part (same size, with replacement, p ~ probs); validation stays an
+  unweighted held-out split. W [n, ds]: per-transition weights appended to the target (the
+  transition index rides in the unused 'truncated' field)."""
+  from mbrl.types import TransitionBatch
+  from mbrl.util.replay_buffer import BootstrapIterator, TransitionIterator
+  n = len(train['act'])
+  rng = np.random.default_rng(seed)
+  z = np.zeros(n, bool)
+  allb = TransitionBatch(train['obs'], train['act'], train['nxt'], train['rew'], z,
+                         np.arange(n))
+  perm = rng.permutation(n)
+  nval = int(n * ov.validation_ratio)
+  tr, va = perm[:n - nval], perm[n - nval:]
+  if probs is not None:
+    p = probs[tr] / probs[tr].sum()
+    tr = rng.choice(tr, size=len(tr), replace=True, p=p)
+  ti = BootstrapIterator(allb[tr], ov.model_batch_size, len(dyn), shuffle_each_epoch=True,
+                         permute_indices=ov.get('bootstrap_permutes', False), rng=rng)
+  vi = TransitionIterator(allb[va], ov.model_batch_size, shuffle_each_epoch=False, rng=rng)
+  if W is not None:
+    Wt = torch.as_tensor(W, dtype=torch.float32, device=dyn.device)
+    orig = dyn._process_batch
+
+    def with_w(batch, _as_float=False):
+      mi, tg = orig(batch, _as_float)
+      idx = torch.as_tensor(np.asarray(batch.truncateds), device=dyn.device).long()
+      return mi, torch.cat([tg, Wt[idx]], -1)
+    dyn._process_batch = with_w
+  dyn.update_normalizer(allb)
+  trainer.train(ti, dataset_val=vi, num_epochs=ov.get('num_epochs_train_model', None),
+                patience=ov.get('patience', 1),
+                improvement_threshold=ov.get('improvement_threshold', 0.01))
+
+
+@torch.no_grad()
+def kernel_counts(q, ref, bw, chunk=512):
+  """sum_j exp(-|q_i - ref_j|^2 / (2 bw^2)) for each row of q (torch, on ref's device)."""
+  out = []
+  for i in range(0, len(q), chunk):
+    out.append(torch.exp(-torch.cdist(q[i:i + chunk], ref) ** 2 / (2 * bw * bw)).sum(1))
+  return torch.cat(out)
+
+
+def norm_inputs(train):
+  x = np.concatenate([train['obs'], train['act']], 1)
+  mx, sx = x.mean(0), x.std(0) + 1e-8
+  return lambda s, a: (np.concatenate([s, a], 1) - mx) / sx
+
+
+KBW = (0.5, 1.0, 2.0)
+
+
+def measure(args):
+  """N(x) and the balanced measuring model's in-sample sigma^2 at the training points."""
+  env, cfgE = args.env, ENVS[args.env]
+  torch.manual_seed(args.seed)
+  np.random.seed(args.seed)
+  sets, _ = load_sets(env)
+  train, ev = split(env, sets)
+  P = np.load(OUT / env / 'eval.npy', allow_pickle=True).item()
+  ds, da = train['obs'].shape[1], train['act'].shape[1]
+  dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+  t0 = time.time()
+  nx = norm_inputs(train)
+  X = torch.as_tensor(nx(train['obs'], train['act']), dtype=torch.float32, device=dev)
+  rng = np.random.default_rng(1000 + args.seed)
+  qi = rng.choice(len(X), size=min(4000, len(X)), replace=False)
+  d32 = torch.cat([torch.cdist(X[qi[i:i + 500]], X).topk(33, largest=False).values[:, -1]
+                   for i in range(0, len(qi), 500)])
+  r32 = float(d32.median())
+  E = P['medium_ho']
+  Xe = torch.as_tensor(nx(ev['medium_ho']['obs'][E['idx']], ev['medium_ho']['act'][E['idx']]),
+                       dtype=torch.float32, device=dev)
+  N = {k: kernel_counts(X, X, k * r32).cpu().numpy() for k in KBW}
+  Ne = {k: kernel_counts(Xe, X, k * r32).cpu().numpy() for k in KBW}
+  t1 = time.time()
+  out = OUT / env / f'measure_b{args.balance}_s{args.seed}'
+  out.mkdir(parents=True, exist_ok=True)
+  cfg, dyn, trainer = build_model(args, cfgE, ds, da, 'none', 0.0, out)
+  probs = 1.0 / np.maximum(N[args.kbw], 1.0) if args.balance else None
+  train_ensemble(dyn, trainer, cfg.overrides, train, args.seed, probs=probs)
+  gm = dyn.model
+  gm.eval()
+  el = list(gm.elite_models) if gm.elite_models is not None else list(range(len(gm)))
+
+  def sig2(s, a):
+    vs = []
+    for i in range(0, len(s), 20000):
+      with torch.no_grad():
+        x = dyn.input_normalizer.normalize(torch.as_tensor(
+            np.concatenate([s[i:i + 20000], a[i:i + 20000]], 1), dtype=torch.float32,
+            device=dyn.device)).float()
+        _, lv = gm.forward(x[None].expand(len(gm), -1, -1).contiguous(),
+                           use_propagation=False)
+      vs.append(torch.exp(lv[el][..., :ds]).mean(0).cpu().numpy())
+    return np.concatenate(vs)
+  h = sig2(train['obs'], train['act'])
+  he = sig2(ev['medium_ho']['obs'][E['idx']], ev['medium_ho']['act'][E['idx']])
+  np.savez(OUT / env / f'measure_b{args.balance}_s{args.seed}.npz', h=h, r32=r32,
+           **{f'N{k}': v for k, v in N.items()})
+  # diagnostics on held-out medium points by contact category (sigma^2 relative to flight,
+  # or to stance where there is no flight)
+  cats = E['cats']
+  ref = 'flight' if (cats == 'flight').sum() >= 20 else 'stance'
+  hn = he / np.median(he[cats == ref], 0)
+  diag = dict(env=env, seed=args.seed, balance=args.balance, r32=r32, ref=ref,
+              seconds_counts=t1 - t0, seconds_total=time.time() - t0,
+              h_train_quantiles=np.quantile(h.mean(1), [0.01, 0.5, 0.99]).tolist())
+  for c in sorted(set(cats) - {'na'}) + ['all']:
+    m = (cats == c) if c != 'all' else np.ones(len(cats), bool)
+    diag[c] = dict(n=int(m.sum()), h_rel=float(np.median(hn[m])),
+                   **{f'N{k}': float(np.median(Ne[k][m])) for k in KBW})
+  (out / 'measure.json').write_text(json.dumps(diag, indent=1))
+  print(json.dumps(diag, indent=1), flush=True)
+
+
 def fit(args):
   import mbrl.models
   import mbrl.util
   import mbrl.util.common
   from mbpo_probe import run_mbpo
   env, cfgE = args.env, ENVS[args.env]
-  out = OUT / env / f'{args.kind}_{args.lam}__s{args.seed}'
+  tag = args.kind
+  if args.kind == 'fisher_dens':
+    tag += f'_k{args.kbw}b{args.balance}'
+  out = OUT / env / f'{tag}_{args.lam}__s{args.seed}'
   out.mkdir(parents=True, exist_ok=True)
   (out / 'penalty.csv').unlink(missing_ok=True)
   torch.manual_seed(args.seed)
@@ -195,24 +345,25 @@ def fit(args):
   train, ev = split(env, sets)
   P = np.load(OUT / env / 'eval.npy', allow_pickle=True).item()
   ds, da = train['obs'].shape[1], train['act'].shape[1]
-  ns = types.SimpleNamespace(env=cfgE['mbpo'], kind=args.kind, lam0=args.lam, c=1e30,
-                             frac=0.5, out=str(out), log_every=500, seed=args.seed,
-                             num_steps=0)
-  cfg = run_mbpo.build_cfg(ns)
-  cfg.dynamics_model.obs_size = ds
-  if args.max_epochs:
-    cfg.overrides.num_epochs_train_model = args.max_epochs
-  dyn = mbrl.util.common.create_one_dim_tr_model(cfg, (ds,), (da,))
-  buf = mbrl.util.ReplayBuffer(len(train['act']), (ds,), (da,),
-                               rng=np.random.default_rng(args.seed), obs_type=np.double,
-                               action_type=np.double, reward_type=np.double)
-  z = np.zeros(len(train['act']), bool)
-  buf.add_batch(train['obs'], train['act'], train['nxt'], train['rew'], z, z)
-  trainer = mbrl.models.ModelTrainer(dyn, optim_lr=cfg.overrides.model_lr,
-                                     weight_decay=cfg.overrides.model_wd)
   t0 = time.time()
-  mbrl.util.common.train_model_and_save_model_and_data(dyn, trainer, cfg.overrides, buf,
-                                                      work_dir=None)
+  extra = {}
+  if args.kind == 'fisher_dens':
+    M = np.load(OUT / env / f'measure_b{args.balance}_s{args.seed}.npz')
+    Nc = np.maximum(M[f'N{args.kbw}'], 1.0)[:, None]
+    W = 1.0 / (Nc * np.maximum(M['h'], args.hfloor))
+    extra = dict(w_quantiles=np.quantile(W, [0.01, 0.5, 0.99], 0).mean(1).tolist(),
+                 kbw=args.kbw, balance=args.balance)
+    cfg, dyn, trainer = build_model(args, cfgE, ds, da, 'fisher_split', args.lam, out)
+    train_ensemble(dyn, trainer, cfg.overrides, train, args.seed, W=W)
+  else:
+    cfg, dyn, trainer = build_model(args, cfgE, ds, da, args.kind, args.lam, out)
+    buf = mbrl.util.ReplayBuffer(len(train['act']), (ds,), (da,),
+                                 rng=np.random.default_rng(args.seed), obs_type=np.double,
+                                 action_type=np.double, reward_type=np.double)
+    z = np.zeros(len(train['act']), bool)
+    buf.add_batch(train['obs'], train['act'], train['nxt'], train['rew'], z, z)
+    mbrl.util.common.train_model_and_save_model_and_data(dyn, trainer, cfg.overrides, buf,
+                                                        work_dir=None)
   gm = dyn.model
   gm.eval()
   elites = list(gm.elite_models) if gm.elite_models is not None else list(range(len(gm)))
@@ -243,7 +394,7 @@ def fit(args):
                                               for g, gi in groups.items() if gi}}
   res = dict(env=env, kind=args.kind, lam=args.lam, seed=args.seed,
              fit=dict(seconds=time.time() - t0, updates=gm.n_updates, elites=[int(e) for e in elites]),
-             ntrain=len(train['act']))
+             ntrain=len(train['act']), **extra)
   for name, E in ev.items():
     p = P[name]
     idx, cats = p['idx'], p['cats']
@@ -280,16 +431,23 @@ def fit(args):
 def main():
   ap = argparse.ArgumentParser(description=__doc__,
                                formatter_class=argparse.RawDescriptionHelpFormatter)
-  ap.add_argument('mode', choices=['prepare', 'fit'])
+  ap.add_argument('mode', choices=['prepare', 'fit', 'measure'])
   ap.add_argument('--env', required=True, choices=list(ENVS))
   ap.add_argument('--kind', default='none',
-                  choices=['none', 'gp_exact', 'fisher_exact', 'fisher_joint', 'fisher_full'])
+                  choices=['none', 'gp_exact', 'fisher_exact', 'fisher_joint', 'fisher_full',
+                           'fisher_dens'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--max-epochs', type=int, default=0)
+  ap.add_argument('--balance', type=int, default=1, help='measure: density-balanced resample')
+  ap.add_argument('--kbw', type=float, default=1.0,
+                  help='kernel bandwidth / median 32nd-neighbour distance (one of 0.5, 1, 2)')
+  ap.add_argument('--hfloor', type=float, default=1e-8, help='fisher_dens: floor on h')
   args = ap.parse_args()
   if args.mode == 'prepare':
     prepare(args.env)
+  elif args.mode == 'measure':
+    measure(args)
   else:
     fit(args)
 
