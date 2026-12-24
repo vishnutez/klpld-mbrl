@@ -125,3 +125,30 @@ def measure(model, x, mask=None, floor=None):
   h = s2 - e
   h = torch.maximum(h, floor) if floor is not None else h.clamp(min=1e-12)
   return dict(e=e, h=h, s2=s2, w=e / h / h)
+
+
+@torch.no_grad()
+def heldout_var(model, x, mask):
+  """Held-out sigma^2 [n, out] at points x: the mean predicted variance of the members that did
+  not train on each point (mask[m, i] False); all members where every member did."""
+  _, var = predict_members(model, x)
+  held = 1.0 - torch.as_tensor(mask, device=x.device, dtype=var.dtype)[..., None]
+  cnt = held.sum(0)
+  return torch.where(cnt > 0, (var * held).sum(0) / cnt.clamp(min=1), var.mean(0))
+
+
+@torch.no_grad()
+def measure_curve(model_full, mask_full, model_half, mask_half, x, floor, alpha=1.0):
+  """Learning-curve split. err_n(x) = h(x) + A(x) / n^alpha, measured by held-out sigma^2 of
+  an ensemble trained on all N points (model_full) and one trained on a fixed half
+  (model_half; mask_half[m, i] True where its member m trains on point i):
+
+    e = (err_{N/2} - err_N) / (2^alpha - 1)    the part more data removes (epistemic)
+    h = err_N - e                              the part it does not (hardness)
+
+  clamped to e >= 0, h >= floor. Returns e, h, err_full, err_half and w = (e / h) / h."""
+  err_f = heldout_var(model_full, x, mask_full)
+  err_h = heldout_var(model_half, x, mask_half)
+  e = ((err_h - err_f) / (2.0 ** alpha - 1.0)).clamp(min=0.0)
+  h = torch.maximum(err_f - e, floor)
+  return dict(e=e, h=h, err_full=err_f, err_half=err_h, w=e / h / h)

@@ -10,10 +10,18 @@ Training states are drawn unevenly in x: [-1, -1/3) sparse (10%), [-1/3, 1/3) de
 [1/3, 1] medium (30%, contains the wall band); v ~ U[-2, 2], a ~ U[-1, 1].
 Test points are uniform over the box, labelled wall (the step reaches the wall) or by region.
 
-Each point is held out from 2 of the 7 members (split.fold_mask), for every arm. fisher_split
-fits twice: an unpenalized pass to measure e and h on the training points, then a fresh
-penalized pass with those weights fixed. After training, every arm gets a held-out sigma fit
-(means unchanged) for the calibration metrics.
+Each point is held out from 2 of the 7 members (split.fold_mask), for every arm. The weighted
+arms fit twice: an unpenalized pass to measure e and h on the training points, then a fresh
+penalized pass with fixed per-point weights w (penalty kind fisher_split):
+
+  fisher_split      w = e/h^2, learning-curve split (split.measure_curve: a second ensemble on
+                    a fixed half of the data gives err at N/2; e = err_{N/2} - err_N)
+  fisher_split_dis  w = e/h^2, disagreement split (split.measure: e = held-out disagreement)
+  fisher_h          w = 1/h (learning-curve h): Fisher geometry with the hardness only
+  fisher_h_dec      w = c/(c + N) / h: the same with the global data decay
+
+After training, every arm gets a held-out sigma fit (means unchanged) for calibration.
+Training length is max(--steps, --epochs passes over a member's data).
 
   python -m toy.split_wall --n 3000 --kind fisher_split --lam 1e-3 --seed 0 --out ...
 """
@@ -89,24 +97,41 @@ def run(args):
   mask = split.fold_mask(args.n, 7, args.heldout, rng)
   floor = T(args.floor * Y.var(0))
   batch = min(256, max(32, args.n // 8))
-  out = dict(vars(args), batch=batch)
+  steps = max(args.steps, int(args.epochs * np.ceil(mask[0].sum() / batch)))
+  out = dict(vars(args), batch=batch, train_steps=steps)
+  # a fixed random half of the training points, with its own folds, for err at N/2
+  half = rng.random(args.n) < 0.5
+  mask_half = np.zeros_like(mask)
+  mask_half[:, half] = split.fold_mask(int(half.sum()), 7, args.heldout, rng)
 
-  def fit(kind, lam, yy):
+  def fit(kind, lam, yy, m_mask):
     m = build(kind, lam, dev)
-    split.train_members(m, x, yy, mask, args.steps, batch, rng=rng)
+    split.train_members(m, x, yy, m_mask, steps, batch, rng=rng)
     return m
 
+  def measure_all():
+    m_full = fit('none', 0.0, y, mask)
+    split.fit_sigma_heldout(m_full, x, y, mask, args.sigma_steps, batch, rng=rng)
+    m_half = fit('none', 0.0, y, mask_half)
+    split.fit_sigma_heldout(m_half, x, y, mask_half, args.sigma_steps, batch, rng=rng)
+    return (m_full, split.measure_curve(m_full, mask, m_half, mask_half, x, floor, args.alpha),
+            split.measure(m_full, x, mask, floor))
+
   t0 = time.time()
-  if args.kind == 'fisher_split':
-    m0 = fit('none', 0.0, y)
-    split.fit_sigma_heldout(m0, x, y, mask, args.sigma_steps, batch, rng=rng)
-    meas = split.measure(m0, x, mask, floor)
-    wq = torch.quantile(meas['w'], torch.tensor([0.5, 0.9, 0.99, 1.0], device=dev), dim=0)
+  weighted = args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
+  if weighted or args.kind == 'none':
+    m_full, curve, dis = measure_all()
+  if weighted:
+    w = {'fisher_split': curve['w'], 'fisher_split_dis': dis['w'],
+         'fisher_h': 1.0 / curve['h'],
+         'fisher_h_dec': (args.c / (args.c + args.n)) / curve['h']}[args.kind]
+    wq = torch.quantile(w, torch.tensor([0.5, 0.9, 0.99, 1.0], device=dev), dim=0)
     out['w_quantiles_per_dim'] = wq.T.cpu().numpy().tolist()
-    out['h_at_floor_frac'] = float((meas['h'] <= floor * 1.0001).float().mean())
-    model = fit('fisher_split', args.lam, torch.cat([y, meas['w']], 1))
+    model = fit('fisher_split', args.lam, torch.cat([y, w], 1), mask)
+  elif args.kind == 'none':
+    model = m_full
   else:
-    model = fit(args.kind, args.lam, y)
+    model = fit(args.kind, args.lam, y, mask)
   mu_t, var_insample = split.predict_members(model, xt)
   split.fit_sigma_heldout(model, x, y, mask, args.sigma_steps, batch, rng=rng)
   _, var_held = split.predict_members(model, xt)
@@ -126,28 +151,32 @@ def run(args):
                          z2_heldout=float(z2_held[k].mean())) for c, k in cats.items()}
   out['test']['all'] = dict(n=len(err), err=float(err.mean()))
   # validation: a fresh draw from the training distribution, for choosing lambda
-  Xv, Yv, _ = sample(args.n_test, np.random.default_rng(20_000 + args.seed))
+  Xv, Yv, hit_v = sample(args.n_test, np.random.default_rng(20_000 + args.seed))
   mu_v, _ = split.predict_members(model, T((Xv - mx) / sx))
-  out['val_err'] = float((((mu_v.mean(0) - T(Yv)) ** 2) / vt).mean())
-
-  # diagnostics of the split on the training points (the final model, held-out sigma)
-  d = split.measure(model, x, mask, floor)
-  neff = (d['h'] / d['e'].clamp(min=1e-30)).mean(1).cpu().numpy()
-  hh = (d['h'] / floor).mean(1).cpu().numpy()
-  ee = (d['e'] / T(Y.var(0))).mean(1).cpu().numpy()
-  tr = {'wall': hit}
+  ev = (((mu_v.mean(0) - T(Yv)) ** 2) / vt).mean(1).cpu().numpy()
+  out['val_err'] = float(ev.mean())
+  vc = {'wall': hit_v}
   for r, name in enumerate(REGIONS):
-    tr[name] = (~hit) & (region_of(X[:, 0]) == r)
-  dens = density(X[:, 0], args.n)
-  out['train_split'] = {c: dict(n=int(k.sum()), h_over_floor=float(np.median(hh[k])),
-                                e_rel=float(np.median(ee[k])),
-                                neff=float(np.median(neff[k])),
-                                density=float(np.median(dens[k]))) if k.any() else None
-                        for c, k in tr.items()}
-  smooth = ~hit
-  rk = lambda v: np.argsort(np.argsort(v))
-  out['train_split']['spearman_logneff_density_smooth'] = float(
-      np.corrcoef(rk(neff[smooth]), rk(dens[smooth]))[0, 1])
+    vc[name] = (~hit_v) & (region_of(Xv[:, 0]) == r)
+  out['val_cat'] = {c: float(ev[k].mean()) for c, k in vc.items()}
+
+  # diagnostics of both splits on the training points (unpenalized measurement)
+  if weighted or args.kind == 'none':
+    tr = {'wall': hit}
+    for r, name in enumerate(REGIONS):
+      tr[name] = (~hit) & (region_of(X[:, 0]) == r)
+    dens = density(X[:, 0], args.n)
+    rk = lambda v: np.argsort(np.argsort(v))
+    for name, d in (('train_split', curve), ('train_split_dis', dis)):
+      neff = (d['h'] / d['e'].clamp(min=1e-30)).mean(1).cpu().numpy()
+      hh = (d['h'] / floor).mean(1).cpu().numpy()
+      ee = (d['e'] / T(Y.var(0))).mean(1).cpu().numpy()
+      out[name] = {c: dict(n=int(k.sum()), h_over_floor=float(np.median(hh[k])),
+                           e_rel=float(np.median(ee[k])), neff=float(np.median(neff[k])),
+                           density=float(np.median(dens[k]))) if k.any() else None
+                   for c, k in tr.items()}
+      out[name]['spearman_logneff_density_smooth'] = float(
+          np.corrcoef(rk(neff[~hit]), rk(dens[~hit]))[0, 1])
   p = pathlib.Path(args.out)
   p.mkdir(parents=True, exist_ok=True)
   (p / 'metrics.json').write_text(json.dumps(out, indent=1))
@@ -160,11 +189,15 @@ def main():
                                formatter_class=argparse.RawDescriptionHelpFormatter)
   ap.add_argument('--n', type=int, default=3000)
   ap.add_argument('--kind', default='none',
-                  choices=['none', 'gp_exact', 'fisher_full', 'fisher_split'])
+                  choices=['none', 'gp_exact', 'fisher_full', 'fisher_split',
+                           'fisher_split_dis', 'fisher_h', 'fisher_h_dec'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)
   ap.add_argument('--steps', type=int, default=4000)
+  ap.add_argument('--epochs', type=int, default=300)
+  ap.add_argument('--alpha', type=float, default=1.0, help='learning-curve exponent')
+  ap.add_argument('--c', type=float, default=1000.0, help='pseudo-count for fisher_h_dec')
   ap.add_argument('--sigma-steps', type=int, default=1500)
   ap.add_argument('--floor', type=float, default=1e-4, help='hardness floor / target var')
   ap.add_argument('--n-test', type=int, default=20000)
