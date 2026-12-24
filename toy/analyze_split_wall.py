@@ -12,23 +12,21 @@ import sys
 
 import numpy as np
 
+from toy.analyze_rollout import tag
+
 CATS = ['sparse', 'dense', 'medium', 'wall']
 KINDS = ['none', 'gp_exact', 'fisher_full', 'fisher_split_dis', 'fisher_split', 'fisher_h',
          'fisher_h_dec', 'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
          'dens_true', 'kde_true0.3', 'kde_true0.5', 'kde_est0.3', 'kde_est0.5',
          'kde_cnt0.3', 'kde_sig0.3', 'kde_fexact0.3', 'kde_sig0.3b',
-         'kde_true0.3k1', 'kde_sigk0.3b']
+         'kde_true0.3k1', 'kde_sigk0.3b', 'kde_true0.3f', 'kde_sig0.3bm-16.0']
 
 
 def main(root):
   runs = collections.defaultdict(list)
   for f in glob.glob(f'{root}/n*/*/metrics.json'):
     d = json.loads(pathlib.Path(f).read_text())
-    kind = d['kind']
-    if kind in ('kde_true', 'kde_est', 'kde_cnt', 'kde_sig', 'kde_sigk', 'kde_fexact'):
-      # tag the kernel bandwidth, balanced measuring model, and a non-default oracle k
-      kind = (f"{kind}{d['bw']}" + ('b' if d.get('balance') else '')
-              + (f"k{d['knn']}" if d.get('knn', 32) != 32 else ''))
+    kind = tag(d)   # bandwidth, balanced measuring model, oracle k, floors
     runs[(d['n'], kind, d['lam'])].append(d)
   ns = sorted({k[0] for k in runs})
   summary = {}

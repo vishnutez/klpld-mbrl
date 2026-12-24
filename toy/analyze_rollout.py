@@ -36,6 +36,8 @@ def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('root')
   ap.add_argument('--mode', default='mean')
+  ap.add_argument('--score', default='all',
+                  help="all: pooled error; balanced: mean of log ratios of wall / nowall")
   a = ap.parse_args()
   runs = collections.defaultdict(list)
   for f in glob.glob(f'{a.root}/n*/*/metrics.json'):
@@ -44,8 +46,10 @@ def main():
       runs[(d['n'], tag(d), d['lam'])].append(d)
   ns = sorted({k[0] for k in runs})
   mean = lambda v, s, p: np.mean([d[s][a.mode][p] for d in v])
-  vscore = lambda n, v: np.log(mean(v, 'rollout_val', 'all')
-                               / mean(runs[(n, 'none', 0.0)], 'rollout_val', 'all'))
+  parts = ['all'] if a.score == 'all' else ['wall', 'nowall']
+  vscore = lambda n, v: np.mean([np.log(mean(v, 'rollout_val', p)
+                                        / mean(runs[(n, 'none', 0.0)], 'rollout_val', p))
+                                 for p in parts])
   for n in ns:
     base = runs[(n, 'none', 0.0)]
     print(f'\nN = {n}  (unpenalized test: ' + ', '.join(
