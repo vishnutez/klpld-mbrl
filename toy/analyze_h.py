@@ -64,6 +64,8 @@ def main(paths):
         est[nm + '_k0.1'] = kernel_sums(T(xn), T(xn), 0.1, T(z[nm]))[1].numpy()
     if 'var_in' in z:                                 # in-sample sigma^2 of the first pass
       est['sig_in'] = z['var_in']
+      for bw in (0.05, 0.1):
+        est[f'sig_in_k{bw}'] = kernel_sums(T(xn), T(xn), bw, T(z['var_in']))[1].numpy()
     # bins: regions (smooth points), then medium points by distance of the step from the wall
     x0 = z['X'][:, 0]
     bins = {'sparse': (~hit) & (x0 < -1 / 3), 'dense': (~hit) & (abs(x0) < 1 / 3),
@@ -84,6 +86,16 @@ def main(paths):
                f'{np.median(h[m, 1] / ht[m, 1]) / dn[1]:9.2g}' for m in bins.values()]
       rho = [np.corrcoef(rk(h[:, j]), rk(ht[:, j]))[0, 1] for j in range(2)]
       print(f'  {name:10s} ' + ' '.join(ratio) + f'   {rho[0]:.2f} {rho[1]:.2f}')
+    print('  within-bin scatter: interquartile range of log10(estimate / true h), dx dv')
+    print('  (0.3 = neighbours typically differ 2x; 1 = 10x)')
+    for name, h in est.items():
+      iqr = []
+      for m in bins.values():
+        for j in range(2):
+          q = np.percentile(np.log10(np.maximum(h[m, j], 1e-30) / ht[m, j]), [25, 75])
+          iqr.append(f'{q[1] - q[0]:4.2f}')
+      print(f'  {name:10s} ' + ' '.join(f'{iqr[2*b]:>9s} {iqr[2*b+1]:>9s}'
+                                         for b in range(len(bins))))
     print('  points per bin: ' + ', '.join(f'{b} {int(m.sum())}' for b, m in bins.items()))
 
 

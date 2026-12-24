@@ -32,6 +32,7 @@ so near x the penalty totals lambda |J|^2 / h once per state, the tabular KL bal
   kde_true          N = kernel count sum_j K(x, x_j) over the training inputs, h = true h
   kde_est           N = kernel count, h = learning-curve h, kernel-averaged
   kde_sig           N = kernel count, h = in-sample sigma^2 of the first-pass model (fixed)
+  kde_sigk          kde_sig with sigma^2 kernel-averaged at bandwidth --hbw (smooth h)
   kde_fexact        fisher_exact (the live model's sigma^2, stop-gradient) times w = 1 / N_kde
   kde_cnt           N = kernel count, h from the count itself: the kernel-averaged held-out
                     squared residual s(x) ~ h(x) + A / N(x); A per dim by a trimmed global
@@ -240,7 +241,7 @@ def run(args):
 
   t0 = time.time()
   dens_kind = args.kind in ('dens_true', 'kde_true', 'kde_est', 'kde_cnt', 'kde_sig',
-                            'kde_fexact')
+                            'kde_sigk', 'kde_fexact')
   weighted = (args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
               or args.kind.startswith('oracle') or dens_kind)
   if weighted or args.kind == 'none':
@@ -282,7 +283,10 @@ def run(args):
       out['count_A'] = A.cpu().numpy().tolist()
     h = {'dens_true': orc['h'] if orc else None, 'kde_true': orc['h'] if orc else None,
          'kde_est': h_kde, 'kde_cnt': h_cnt if args.kind == 'kde_cnt' else None,
-         'kde_sig': var_in[0], 'kde_fexact': torch.ones_like(var_in[0])}[args.kind]
+         'kde_sig': var_in[0],
+         'kde_sigk': kernel_sums(x, x, args.hbw, var_in[0])[1] if args.kind == 'kde_sigk'
+         else None,
+         'kde_fexact': torch.ones_like(var_in[0])}[args.kind]
     N = N.clamp(min=1.0)[:, None]
     h = h.clamp(min=args.dens_hfloor)
     w = 1.0 / (N * h)
@@ -392,7 +396,7 @@ def main():
                            'fisher_split_dis', 'fisher_h', 'fisher_h_dec',
                            'fisher_split_net', 'fisher_h_net', 'oracle_split', 'oracle_h',
                            'dens_true', 'kde_true', 'kde_est', 'kde_cnt', 'kde_sig',
-                           'kde_fexact'])
+                           'kde_sigk', 'kde_fexact'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)
@@ -419,6 +423,7 @@ def main():
   ap.add_argument('--n-eval', type=int, default=100_000, help='dense set for the oracle')
   ap.add_argument('--knn', type=int, default=32, help='neighbours averaged by the oracle')
   ap.add_argument('--bw', type=float, default=0.2, help='kernel bandwidth (normalized inputs)')
+  ap.add_argument('--hbw', type=float, default=0.1, help='kde_sigk: sigma^2 smoothing bandwidth')
   ap.add_argument('--dump', type=int, default=0, help='1: save per-point arrays (points.npz)')
   ap.add_argument('--balance', type=int, default=0,
                   help='1: in-sample sigma^2 from a model trained on density-balanced batches')
