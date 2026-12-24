@@ -157,3 +157,77 @@ def measure_curve(model_full, mask_full, model_half, mask_half, x, floor, alpha=
   e = ((err_h - err_f) / (2.0 ** alpha - 1.0)).clamp(min=0.0)
   h = torch.maximum(err_f - e, floor)
   return dict(e=e, h=h, err_full=err_f, err_half=err_h, w=e / h / h)
+
+
+@torch.no_grad()
+def heldout_sq_resid(model, x, y, mask):
+  """Per point and output dim, the mean squared residual (y - mu_m(x))^2 over the members m
+  that did not train on the point (mask[m, i] False): [n, out]."""
+  mu, _ = predict_members(model, x)
+  held = 1.0 - torch.as_tensor(mask, device=x.device, dtype=mu.dtype)[..., None]
+  r2 = (mu - y[None, :, :mu.shape[-1]]) ** 2
+  return (r2 * held).sum(0) / held.sum(0).clamp(min=1)
+
+
+class EHNet(torch.nn.Module):
+  """Smooth hardness and epistemic variance per output dim: h(x) = floor + exp(a(x)),
+  e(x) = exp(b(x))."""
+
+  def __init__(self, in_size, out_size, hid=64, layers=2):
+    super().__init__()
+    mods, d = [], in_size
+    for _ in range(layers):
+      mods += [torch.nn.Linear(d, hid), torch.nn.SiLU()]
+      d = hid
+    self.body = torch.nn.Sequential(*mods)
+    self.head = torch.nn.Linear(d, 2 * out_size)
+    self.out = out_size
+
+  def forward(self, x):
+    ab = self.head(self.body(x))
+    return ab[:, :self.out], ab[:, self.out:]
+
+
+def fit_eh(x, s_full, s_half, floor, alpha=1.0, steps=3000, lr=1e-3, weight_decay=1e-4,
+           val_frac=0.2, hid=64, rng=None):
+  """Fit EHNet by one Gaussian NLL on the held-out squared residuals of two ensembles:
+  s_full (trained on all N points) has variance h + e and s_half (trained on a half) has
+  variance h + 2^alpha e, at the same x. Full batch, Adam; the best validation loss (a
+  random val_frac of the points) is kept. Returns the net and a function x -> dict(e, h, w)."""
+  rng = rng if rng is not None else np.random.default_rng()
+  n, out = s_full.shape
+  net = EHNet(x.shape[1], out, hid).to(x.device)
+  with torch.no_grad():                       # start at h = mean error, e small
+    net.head.weight.mul_(0.01)
+    net.head.bias[:out] = torch.log(s_full.mean(0).clamp(min=1e-30))
+    net.head.bias[out:] = torch.log(s_full.mean(0).clamp(min=1e-30)) - 3.0
+  val = torch.as_tensor(rng.random(n) < val_frac, device=x.device)
+  k = 2.0 ** alpha
+
+  def nll(idx):
+    a, b = net(x[idx])
+    h, e = floor + torch.exp(a), torch.exp(b)
+    v1, v2 = h + e, h + k * e
+    return (s_full[idx] / v1 + torch.log(v1) + s_half[idx] / v2 + torch.log(v2)).mean()
+
+  opt = torch.optim.Adam(net.parameters(), lr=lr, weight_decay=weight_decay)
+  best, state = np.inf, None
+  for t in range(steps):
+    loss = nll(~val)
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+    if t % 20 == 0 or t == steps - 1:
+      with torch.no_grad():
+        lv = float(nll(val))
+      if lv < best:
+        best, state = lv, {kk: v.clone() for kk, v in net.state_dict().items()}
+  net.load_state_dict(state)
+
+  @torch.no_grad()
+  def predict(xq):
+    a, b = net(xq)
+    h, e = floor + torch.exp(a), torch.exp(b)
+    return dict(e=e, h=h, w=e / h / h)
+
+  return net, predict

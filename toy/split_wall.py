@@ -126,19 +126,27 @@ def run(args):
     m_half = fit('none', 0.0, y, mask_half)
     split.fit_sigma_heldout(m_half, x, y, mask_half, args.sigma_steps, batch, rng=rng,
                              min_logvar=args.sigma_min_logvar)
+    # smooth e(x), h(x): one NLL on both ensembles' held-out squared residuals
+    s_full = split.heldout_sq_resid(m_full, x, y, mask)
+    s_half = split.heldout_sq_resid(m_half, x, y, mask_half)
+    _, eh = split.fit_eh(x, s_full, s_half, floor, args.alpha, steps=args.eh_steps, rng=rng)
     return (m_full, split.measure_curve(m_full, mask, m_half, mask_half, x, floor, args.alpha),
-            split.measure(m_full, x, mask, floor))
+            split.measure(m_full, x, mask, floor), eh(x))
 
   t0 = time.time()
   weighted = args.kind.startswith('fisher_split') or args.kind.startswith('fisher_h')
   if weighted or args.kind == 'none':
-    m_full, curve, dis = measure_all()
+    m_full, curve, dis, net = measure_all()
   if weighted:
     w = {'fisher_split': curve['w'], 'fisher_split_dis': dis['w'],
-         'fisher_h': 1.0 / curve['h'], 'fisher_h_dec': 1.0 / curve['h']}[args.kind]
-    # per-dim median normalization: lambda then sets the typical point's weight and the
-    # estimator only sets the shape across points (comparable lambda grids for all arms)
-    w = w / w.median(0).values.clamp(min=1e-30)
+         'fisher_h': 1.0 / curve['h'], 'fisher_h_dec': 1.0 / curve['h'],
+         'fisher_split_net': net['w'], 'fisher_h_net': 1.0 / net['h']}[args.kind]
+    # per-dim normalization by the median of the positive weights: lambda then sets the
+    # typical point's weight and the estimator only the shape; then clip to
+    # [median / wclip, median * wclip] so a few bad estimates cannot take the whole penalty
+    med = torch.stack([w[:, j][w[:, j] > 0].median() if (w[:, j] > 0).any()
+                       else w.new_tensor(1.0) for j in range(w.shape[1])])
+    w = (w / med).clamp(1.0 / args.wclip, args.wclip)
     if args.kind == 'fisher_h_dec':
       w = w * (args.c / (args.c + args.n))
     wq = torch.quantile(w, torch.tensor([0.5, 0.9, 0.99, 1.0], device=dev), dim=0)
@@ -185,7 +193,7 @@ def run(args):
       tr[name] = (~hit) & (region_of(X[:, 0]) == r)
     dens = density(X[:, 0], args.n)
     rk = lambda v: np.argsort(np.argsort(v))
-    for name, d in (('train_split', curve), ('train_split_dis', dis)):
+    for name, d in (('train_split', curve), ('train_split_dis', dis), ('train_split_net', net)):
       neff = (d['h'] / d['e'].clamp(min=1e-30)).mean(1).cpu().numpy()
       hh = (d['h'] / floor).mean(1).cpu().numpy()
       ee = (d['e'] / T(Y.var(0))).mean(1).cpu().numpy()
@@ -208,13 +216,16 @@ def main():
   ap.add_argument('--n', type=int, default=3000)
   ap.add_argument('--kind', default='none',
                   choices=['none', 'gp_exact', 'fisher_full', 'fisher_split',
-                           'fisher_split_dis', 'fisher_h', 'fisher_h_dec'])
+                           'fisher_split_dis', 'fisher_h', 'fisher_h_dec',
+                           'fisher_split_net', 'fisher_h_net'])
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--heldout', type=int, default=2)
   ap.add_argument('--steps', type=int, default=4000)
   ap.add_argument('--epochs', type=int, default=300)
   ap.add_argument('--alpha', type=float, default=1.0, help='learning-curve exponent')
+  ap.add_argument('--eh-steps', type=int, default=3000, help='steps for the e/h network')
+  ap.add_argument('--wclip', type=float, default=100.0, help='weight clip around the median')
   ap.add_argument('--c', type=float, default=1000.0, help='pseudo-count for fisher_h_dec')
   ap.add_argument('--sigma-steps', type=int, default=1500)
   ap.add_argument('--floor', type=float, default=1e-9,

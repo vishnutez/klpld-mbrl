@@ -14,7 +14,7 @@ import numpy as np
 
 CATS = ['sparse', 'dense', 'medium', 'wall']
 KINDS = ['none', 'gp_exact', 'fisher_full', 'fisher_split_dis', 'fisher_split', 'fisher_h',
-         'fisher_h_dec']
+         'fisher_h_dec', 'fisher_split_net', 'fisher_h_net']
 
 
 def main(root):
@@ -56,7 +56,7 @@ def main(root):
       summary.setdefault(str(n), {})[kind] = dict(lam=lam, seeds=len(v), val=float(val),
                                                   test=row)
     v = runs[(n, 'none', best['none'])]
-    for name in ('train_split', 'train_split_dis'):
+    for name in ('train_split', 'train_split_dis', 'train_split_net'):
       if name not in v[0]:
         continue
       diag = {c: {k: float(np.median([d[name][c][k] for d in v if d[name][c]]))
@@ -80,6 +80,8 @@ def main(root):
         out.append(np.mean([np.log(np.mean([d['val_cat'][c] for d in v]) / vb[c])
                             for c in CATS]))
       return float(np.mean(out)), out
+    if not lams:
+      continue
     res = {lam: score_all(lam) for lam in lams}
     lam = min(res, key=lambda l: res[l][0] if isinstance(res[l], tuple) else np.inf)
     if isinstance(res[lam], tuple):
