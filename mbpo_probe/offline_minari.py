@@ -239,10 +239,11 @@ def train_ensemble(dyn, trainer, ov, train, seed, probs=None, W=None):
     tr = rng.choice(tr, size=len(tr), replace=True, p=p)
   ti = BootstrapIterator(allb[tr], ov.model_batch_size, len(dyn), shuffle_each_epoch=True,
                          permute_indices=ov.get('bootstrap_permutes', False), rng=rng)
-  vi = TransitionIterator(allb[va], ov.model_batch_size, shuffle_each_epoch=False, rng=rng)
+  vi = (TransitionIterator(allb[va], ov.model_batch_size, shuffle_each_epoch=False, rng=rng)
+        if nval > 0 else None)        # None: MBRL-Lib scores on the training set
+  orig = dyn._process_batch
   if W is not None:
     Wt = torch.as_tensor(W, dtype=torch.float32, device=dyn.device)
-    orig = dyn._process_batch
 
     def with_w(batch, _as_float=False):
       obs, nxt = np.asarray(batch.obs), np.asarray(batch.next_obs)
@@ -257,9 +258,12 @@ def train_ensemble(dyn, trainer, ov, train, seed, probs=None, W=None):
   else:
     allb_n = allb
   dyn.update_normalizer(allb_n)
-  trainer.train(ti, dataset_val=vi, num_epochs=ov.get('num_epochs_train_model', None),
-                patience=ov.get('patience', 1),
-                improvement_threshold=ov.get('improvement_threshold', 0.01))
+  try:
+    trainer.train(ti, dataset_val=vi, num_epochs=ov.get('num_epochs_train_model', None),
+                  patience=ov.get('patience', 1),
+                  improvement_threshold=ov.get('improvement_threshold', 0.01))
+  finally:
+    dyn._process_batch = orig         # callers that retrain (PETS) must not stack wrappers
 
 
 @torch.no_grad()
@@ -356,6 +360,8 @@ def fit(args):
   if args.kind == 'fisher_cnt':
     tag += f'_k{args.kbw}a{args.alpha}c{args.wmax:g}'
   out = OUT / env / f'{tag}_{args.lam}__s{args.seed}'
+  if args.dump:                   # diagnostic refit: own dir, keeps the main results intact
+    out = OUT / env / '_diag' / f'{tag}_{args.lam}__s{args.seed}'
   out.mkdir(parents=True, exist_ok=True)
   (out / 'penalty.csv').unlink(missing_ok=True)
   torch.manual_seed(args.seed)
@@ -424,6 +430,7 @@ def fit(args):
   res = dict(env=env, kind=args.kind, lam=args.lam, seed=args.seed,
              fit=dict(seconds=time.time() - t0, updates=gm.n_updates, elites=[int(e) for e in elites]),
              ntrain=len(train['act']), **extra)
+  dump = {}
   for name, E in ev.items():
     p = P[name]
     idx, cats = p['idx'], p['cats']
@@ -437,11 +444,24 @@ def fit(args):
       r['calib'][c] = grp(z2[cats == c])
     hs = p['hstarts']
     cur = E['obs'][hs].copy()
-    hst = []
+    hst, hdim = [], []
     for h in range(H):
-      pm3, _, _ = predict(cur, E['act'][hs + h])
+      pm3, m3, v3 = predict(cur, E['act'][hs + h])
       cur = cur + pm3
-      hst.append(float(((cur - E['nxt'][hs + h]) ** 2 / svar).mean()))
+      e3 = (cur - E['nxt'][hs + h]) ** 2 / svar
+      hst.append(float(e3.mean()))
+      if args.dump:
+        hdim.append(np.stack([e3, (m3.std(0) ** 2) / svar, v3.mean(0) / svar], 0))
+    if args.dump:                 # per start: error / ensemble spread / aleatoric var, per dim
+      import torch as _t
+      Md = np.load(OUT / env / f'measure_b1_s{args.seed}.npz')
+      nx = norm_inputs(train)
+      dv = 'cuda' if _t.cuda.is_available() else 'cpu'
+      X = _t.as_tensor(nx(train['obs'], train['act']), dtype=_t.float32, device=dv)
+      q = lambda s_, a_: kernel_counts(_t.as_tensor(nx(s_, a_), dtype=_t.float32, device=dv),
+                                       X, float(Md['r32'])).cpu().numpy()
+      dump[name] = dict(h=np.array(hdim, np.float32), N_start=q(E['obs'][hs], E['act'][hs]),
+                        one=err.astype(np.float32), N_one=q(s, a), cats=np.asarray(cats))
     r['hstep'] = {str(h): hst[h - 1] for h in (1, 5, 10, 15)}
     if p['noisy'] is not None:
       ok = p['ok']
@@ -452,6 +472,9 @@ def fit(args):
                                               if (ok & (cats == c)).any()}}
     res[name] = r
   (out / 'metrics.json').write_text(json.dumps(res, indent=1))
+  if args.dump:
+    np.savez_compressed(out / 'diag.npz', groups=json.dumps(groups),
+                        **{f'{k}__{f}': v for k, d in dump.items() for f, v in d.items()})
   print(json.dumps({k: (res[k]['onestep']['all']['all'] if isinstance(res[k], dict)
                         and 'onestep' in res[k] else res[k])
                     for k in res}, indent=1))
@@ -468,6 +491,9 @@ def main():
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--max-epochs', type=int, default=0)
+  ap.add_argument('--dump', action='store_true',
+                  help='fit: write per-rollout, per-dim errors and start counts (diag.npz) '
+                       'to OUT/env/_diag/')
   ap.add_argument('--balance', type=int, default=1, help='measure: density-balanced resample')
   ap.add_argument('--kbw', type=float, default=1.0,
                   help='kernel bandwidth / median 32nd-neighbour distance (one of 0.5, 1, 2)')

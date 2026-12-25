@@ -93,7 +93,8 @@ def build_cfg(args):
   dm = L('dynamics_model/gaussian_mlp_ensemble.yaml')
   dm._target_ = 'mbpo_probe.penalized.PenalizedGaussianMLP'
   dm._recursive_ = False
-  dm.pen_kind, dm.pen_lam0, dm.pen_frac = args.kind, args.lam0, 0.5
+  kind = 'fisher_full_w' if args.kind == 'fisher_cnt' else args.kind
+  dm.pen_kind, dm.pen_lam0, dm.pen_frac = kind, args.lam0, 0.5
   if args.decay == 'data':     # lam = lam0 * c / (c + N), N = transitions in the buffer
     dm.pen_decay, dm.pen_c = 'data', args.c
   else:                        # fixed: lam = lam0 throughout
@@ -137,7 +138,33 @@ def _restore_csv(out, steps, n_updates):
   return rows
 
 
-def train(env, term_fn, reward_fn, cfg, out, ckpt_min=30.0):
+@torch.no_grad()
+def count_weights(buf, alpha, wmax, kbw=1.0, nq=2000, nref=20000, seed=0):
+  """Count weights of offline_minari's fisher_cnt, on the buffer: N(x) = Gaussian-kernel count
+  in normalized (s, a), bandwidth kbw times the median distance to the 32nd neighbour (from nq
+  query points against the whole buffer); N is summed over a random subsample of nref buffer
+  points (scaled by n / nref, which leaves the weights unchanged). w = clip((median N / N)^alpha,
+  0, wmax), repeated over the state dims."""
+  from mbpo_probe.offline_minari import kernel_counts
+  n = buf.num_stored
+  x = np.concatenate([buf.obs[:n], buf.action[:n]], 1)
+  x = (x - x.mean(0)) / (x.std(0) + 1e-8)
+  dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+  X = torch.as_tensor(x, dtype=torch.float32, device=dev)
+  rng = np.random.default_rng(seed)
+  qi = rng.choice(n, size=min(nq, n), replace=False)
+  k = min(33, n)
+  r32 = float(torch.cat([torch.cdist(X[qi[i:i + 500]], X).topk(k, largest=False).values[:, -1]
+                         for i in range(0, len(qi), 500)]).median())
+  ri = rng.choice(n, size=min(nref, n), replace=False)
+  N = kernel_counts(X, X[ri], kbw * r32).cpu().numpy() * (n / len(ri))
+  N = np.maximum(N, 1.0)
+  w = np.clip((np.median(N) / N) ** alpha, 0.0, wmax)
+  return np.repeat(w[:, None], buf.obs.shape[1], 1), dict(r32=r32, w_mean=float(w.mean()),
+                                                          frac_clip=float((w >= wmax).mean()))
+
+
+def train(env, term_fn, reward_fn, cfg, out, ckpt_min=30.0, cnt=None):
   """mbrl.algorithms.pets.train, plus the pre-training one-step error of each transition,
   with checkpoint and resume at episode boundaries."""
   import mbrl.constants
@@ -225,8 +252,19 @@ def train(env, term_fn, reward_fn, cfg, out, ckpt_min=30.0):
     while not done:
       if steps % cfg.algorithm.freq_train_model == 0:
         gm.pen_ndata = buf.num_stored
-        mbrl.util.common.train_model_and_save_model_and_data(dyn, trainer, cfg.overrides, buf,
-                                                            work_dir=None)
+        if cnt is None:
+          mbrl.util.common.train_model_and_save_model_and_data(dyn, trainer, cfg.overrides, buf,
+                                                              work_dir=None)
+        else:                 # same MBRL-Lib training, with per-transition count weights
+          from mbpo_probe.offline_minari import train_ensemble
+          n = buf.num_stored
+          W, info = count_weights(buf, cnt['alpha'], cnt['wmax'], seed=cfg.seed + steps)
+          train_ensemble(dyn, trainer, cfg.overrides,
+                         dict(obs=buf.obs[:n], act=buf.action[:n], nxt=buf.next_obs[:n],
+                              rew=buf.reward[:n]), cfg.seed + steps, W=W)
+          with open(pathlib.Path(out) / 'weights.csv', 'a') as f:
+            f.write(f"{steps},{n},{info['r32']:.4g},{info['w_mean']:.4g},"
+                    f"{info['frac_clip']:.4g}\n")
         print(f'step {steps}: model trained ({time.time() - T0:.0f} s)', flush=True)
       nxt, r, term, trunc, _ = mbrl.util.common.step_env_and_add_to_buffer(env, obs, agent, {},
                                                                           buf)
@@ -259,7 +297,10 @@ def main():
                                formatter_class=argparse.RawDescriptionHelpFormatter)
   ap.add_argument('--env', default='halfcheetah', choices=list(OVERRIDES))
   ap.add_argument('--kind', default='none',
-                  choices=['none', 'gp_exact', 'fisher_exact', 'fisher_joint', 'fisher_full'])
+                  choices=['none', 'gp_exact', 'fisher_exact', 'fisher_joint', 'fisher_full',
+                           'fisher_cnt'])
+  ap.add_argument('--alpha', type=float, default=0.5, help='fisher_cnt: weight exponent')
+  ap.add_argument('--wmax', type=float, default=10.0, help='fisher_cnt: weight cap')
   ap.add_argument('--lam0', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--out', required=True)
@@ -286,7 +327,8 @@ def main():
   np.random.seed(args.seed)
   torch.manual_seed(args.seed)
   t0 = time.time()
-  best = train(env, term_fn, reward_fn, cfg, str(out), args.ckpt_min)
+  cnt = dict(alpha=args.alpha, wmax=args.wmax) if args.kind == 'fisher_cnt' else None
+  best = train(env, term_fn, reward_fn, cfg, str(out), args.ckpt_min, cnt)
   (out / 'ckpt.pt').unlink(missing_ok=True)
   (out / 'DONE').write_text(f'best {best}\nseconds {time.time() - t0:.0f}\n')
   print(f'done: best {best:.1f} in {(time.time() - t0) / 3600:.2f} h', flush=True)
