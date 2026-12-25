@@ -216,15 +216,21 @@ def train_ensemble(dyn, trainer, ov, train, seed, probs=None, W=None):
   """MBRL-Lib's train_model_and_save_model_and_data on arrays: shuffled split into train and
   validation (validation_ratio), bootstrap iterator, early stopping on validation. probs:
   resample the training part (same size, with replacement, p ~ probs); validation stays an
-  unweighted held-out split. W [n, ds]: per-transition weights appended to the target (the
-  transition index rides in the unused 'truncated' field)."""
+  unweighted held-out split. W [n, ds]: per-transition weights appended to the target. The
+  transition index rides as an extra last column of obs and next_obs, stripped before the
+  model sees the batch (MBRL-Lib's ensemble batching casts 'truncated' to bool, so it cannot
+  carry it)."""
   from mbrl.types import TransitionBatch
   from mbrl.util.replay_buffer import BootstrapIterator, TransitionIterator
   n = len(train['act'])
   rng = np.random.default_rng(seed)
   z = np.zeros(n, bool)
-  allb = TransitionBatch(train['obs'], train['act'], train['nxt'], train['rew'], z,
-                         np.arange(n))
+  if W is not None:
+    col = np.arange(n, dtype=np.float64)[:, None]
+    allb = TransitionBatch(np.concatenate([train['obs'], col], 1), train['act'],
+                           np.concatenate([train['nxt'], col], 1), train['rew'], z, z)
+  else:
+    allb = TransitionBatch(train['obs'], train['act'], train['nxt'], train['rew'], z, z)
   perm = rng.permutation(n)
   nval = int(n * ov.validation_ratio)
   tr, va = perm[:n - nval], perm[n - nval:]
@@ -239,11 +245,18 @@ def train_ensemble(dyn, trainer, ov, train, seed, probs=None, W=None):
     orig = dyn._process_batch
 
     def with_w(batch, _as_float=False):
-      mi, tg = orig(batch, _as_float)
-      idx = torch.as_tensor(np.asarray(batch.truncateds), device=dyn.device).long()
-      return mi, torch.cat([tg, Wt[idx]], -1)
+      obs, nxt = np.asarray(batch.obs), np.asarray(batch.next_obs)
+      idx = obs[..., -1].astype(np.int64)
+      assert (nxt[..., -1].astype(np.int64) == idx).all()
+      b = TransitionBatch(obs[..., :-1], batch.act, nxt[..., :-1], batch.rewards,
+                          batch.terminateds, batch.truncateds)
+      mi, tg = orig(b, _as_float)
+      return mi, torch.cat([tg, Wt[torch.as_tensor(idx, device=dyn.device)]], -1)
     dyn._process_batch = with_w
-  dyn.update_normalizer(allb)
+    allb_n = TransitionBatch(train['obs'], train['act'], train['nxt'], train['rew'], z, z)
+  else:
+    allb_n = allb
+  dyn.update_normalizer(allb_n)
   trainer.train(ti, dataset_val=vi, num_epochs=ov.get('num_epochs_train_model', None),
                 patience=ov.get('patience', 1),
                 improvement_threshold=ov.get('improvement_threshold', 0.01))
