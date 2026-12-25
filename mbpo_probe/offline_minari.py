@@ -359,6 +359,8 @@ def fit(args):
     tag += f'_k{args.kbw}b{args.balance}'
   if args.kind == 'fisher_cnt':
     tag += f'_k{args.kbw}a{args.alpha}c{args.wmax:g}'
+  if args.kind == 'fisher_dim':
+    tag += f'_{args.dims.replace(",", "-")}x{args.dimw:g}'
   out = OUT / env / f'{tag}_{args.lam}__s{args.seed}'
   if args.dump:                   # diagnostic refit: own dir, keeps the main results intact
     out = OUT / env / '_diag' / f'{tag}_{args.lam}__s{args.seed}'
@@ -388,6 +390,13 @@ def fit(args):
     extra = dict(w_quantiles=np.quantile(w, [0.01, 0.1, 0.5, 0.9, 0.99]).tolist(),
                  w_mean=float(w.mean()), frac_clipped=float((w >= args.wmax).mean()),
                  kbw=args.kbw, alpha=args.alpha, wmax=args.wmax)
+    cfg, dyn, trainer = build_model(args, cfgE, ds, da, 'fisher_full_w', args.lam, out)
+    train_ensemble(dyn, trainer, cfg.overrides, train, args.seed, W=W)
+  elif args.kind == 'fisher_dim':  # per-output lambda: Fisher-full, output dims in --dims x dimw
+    dims = [int(i) for i in args.dims.split(',')]
+    W = np.ones((len(train['act']), ds))
+    W[:, dims] = args.dimw
+    extra = dict(dims=dims, dimw=args.dimw)
     cfg, dyn, trainer = build_model(args, cfgE, ds, da, 'fisher_full_w', args.lam, out)
     train_ensemble(dyn, trainer, cfg.overrides, train, args.seed, W=W)
   else:
@@ -487,7 +496,11 @@ def main():
   ap.add_argument('--env', required=True, choices=list(ENVS))
   ap.add_argument('--kind', default='none',
                   choices=['none', 'gp_exact', 'fisher_exact', 'fisher_joint', 'fisher_full',
-                           'fisher_dens', 'fisher_cnt'])
+                           'fisher_dens', 'fisher_cnt', 'fisher_dim'])
+  ap.add_argument('--dims', default='0,1,2,3,4,16,17,18',
+                  help="fisher_dim: output dims with the larger weight (default: Ant torso "
+                       "height, orientation quaternion and angular velocity)")
+  ap.add_argument('--dimw', type=float, default=100.0, help='fisher_dim: weight on --dims')
   ap.add_argument('--lam', type=float, default=0.0)
   ap.add_argument('--seed', type=int, default=0)
   ap.add_argument('--max-epochs', type=int, default=0)

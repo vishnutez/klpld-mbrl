@@ -1,0 +1,58 @@
+# Hopper-hop online check (2026-12-25): does exact Fisher at least match GPLD?
+# Hopper-hop has GPLD's largest per-task gain (99 -> 171, ICLR Table 1) and our
+# task-screen baseline is weak (22 at 500k env steps), so there is headroom.
+# Fisher uses the 'logit' estimator (exact, unbiased; gradient cos 0.93/0.99 with
+# exact Fisher at 1/8 probes on hopper-hop), at lambda_0/4 (exact Fisher ~ 4x GP).
+# 3 arms x 5 seeds, 1M env steps each.
+#
+#   python3 slurm/launch.py submit slurm/sweeps/hopper_hop.toml
+#   python analyze_sweep.py slurm/sweeps/hopper_hop.toml --ref baseline \
+#       --compare fisher-logit-0.0625:gpld-0.25 --include-incomplete
+name = "hopper_hop"
+account = "prj-02-llm-reasoning-kalathil"
+qos = "standard"
+exclude = ["dgx001", "dgx009", "dgx053", "dgx063", "dgx087"]
+time = "12:00:00"      # ~1.9 h per 500k env steps on walker; margin for the penalty
+pack = 1
+cpus_per_run = 24
+mem_per_run_gb = 48
+setup = [
+  "module load Anaconda3/2026.07-1",
+  'eval "$(conda shell.bash hook)"',
+  "conda activate klpld",
+]
+
+tasks = ["dmc_hopper_hop"]
+seeds = [0, 1, 2, 3, 4]
+
+[wandb]
+project = "klpld"
+entity = "ml-wave"
+
+[env]
+STEPS = 500000       # agent steps = 1M env steps (action repeat 2)
+SAVE_EVERY = 125000  # checkpoints at 250k, 500k, 750k, 1M env steps
+SAMPLE_FRAC = 0.5
+DECAY_TYPE = "sqrt_time"
+
+[[arms]]
+name = "baseline"
+env = { ARM = "baseline" }
+
+[[arms]]
+name = "gpld-0.25"
+env = { ARM = "gpld", POST_LAM = 0.25 }
+
+[[arms]]
+name = "fisher-logit-0.0625"
+env = { ARM = "fisher", POST_LAM = 0.0625, FISHER_ESTIMATOR = "logit" }
+
+# 2026-12-25: Fisher with a fixed lambda at GP's value (no /4, no decay).
+[[arms]]
+name = "fisher-logit-0.25-fixed"
+env = { ARM = "fisher", POST_LAM = 0.25, FISHER_ESTIMATOR = "logit", DECAY_TYPE = "none" }
+
+# 2026-12-25: Fisher at GP's lambda_0 (no /4) with GP's sqrt_time decay.
+[[arms]]
+name = "fisher-logit-0.25"
+env = { ARM = "fisher", POST_LAM = 0.25, FISHER_ESTIMATOR = "logit" }
