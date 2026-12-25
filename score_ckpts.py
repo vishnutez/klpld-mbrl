@@ -59,16 +59,18 @@ def discover(runs_root, task=None):
   return out
 
 
-def make_config(logdir, tmp, openloop=True, penprobe=0, gradprobe=0):
+def make_config(logdir, tmp, openloop=True, penprobe=0, gradprobe=0, estprobe=0):
   config = elements.Config.load(str(logdir / 'config.yaml'))
   # Runs older than a report option lack its key, which update() rejects.
   d = dict(config)
   d['agent'] = dict(d['agent'])
   d['agent'].setdefault('report_penprobe', 0)
   d['agent'].setdefault('report_gradprobe', 0)
+  d['agent'].setdefault('report_estprobe', 0)
   return elements.Config(d).update({
       'logdir': str(tmp), 'agent.report_openloop': openloop,
       'agent.report_penprobe': penprobe, 'agent.report_gradprobe': gradprobe,
+      'agent.report_estprobe': estprobe,
       'jax.prealloc': False,
       'run.envs': 1, 'run.eval_envs': 1})
 
@@ -246,7 +248,7 @@ def penalties(args):
     by_arm[r[1]].append(r)
   for arm, rs in sorted(by_arm.items()):
     config = make_config(rs[0][3], tmp, openloop=False, penprobe=args.probe_points,
-                         gradprobe=args.grad_points)
+                         gradprobe=args.grad_points, estprobe=args.est_draws)
     rep = repeat_of(config)
     agent = dmain.make_agent(config)
     stream = iter(agent.stream(itertools.cycle(batches)))
@@ -299,6 +301,10 @@ def main():
   p.add_argument('--grad-points', type=int, default=0,
                  help='points per batch for the parameter-gradient cosines of the exact '
                       'GP and Fisher penalties (penalties; 0: skip)')
+  p.add_argument('--est-draws', type=int, default=0,
+                 help='with --grad-points: one-probe draws per training estimator (gp_hutch, '
+                      'score, weighted, logit) for their gradient cosines and relative error '
+                      'against the exact GP and Fisher gradients (penalties; 0: skip)')
   p.add_argument('--max-step', type=int, default=0,
                  help='collect only from checkpoints at or below this agent step (0: all), '
                       'so every run contributes the same checkpoints while some are unfinished')

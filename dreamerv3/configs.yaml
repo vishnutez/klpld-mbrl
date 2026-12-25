@@ -125,6 +125,7 @@ defaults:
     report_openloop: True
     report_penprobe: 0
     report_gradprobe: 0
+    report_estprobe: 0
     report_dump: 0
     report_gradnorms: False
 

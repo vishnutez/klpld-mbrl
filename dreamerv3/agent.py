@@ -465,6 +465,33 @@ class Agent(embodied.jax.Agent):
           for b in kinds[i + 1:]:
             metrics[f'gradprobe/{head}_cos_{a}__{b}'] = (
                 dot(grads[a], grads[b]) / (norm[a] * norm[b] + 1e-30))
+        # One-probe training estimators against the exact gradients, on the
+        # same points: per draw, the cosine with exact GP and exact Fisher and
+        # the relative squared error to Fisher (GP for gp_hutch); plus the
+        # cosine of the draw-averaged gradient. report_estprobe = draws.
+        ndraw = int(self.config.get('report_estprobe', 0))
+        for est in (('gp_hutch', 'score', 'weighted', 'logit') if ndraw else ()):
+          ref = 'gp' if est == 'gp_hutch' else 'fisher'
+          cg, cf, rel, acc = [], [], [], None
+          for d in range(ndraw):
+            key = jax.random.PRNGKey(7919 * d + 1)
+            fn = lambda dd, tt, head=head, est=est, key=key: (
+                self.dyn.estimator_value(dd, tt, head, est, key))
+            g = jax.tree.leaves(nj.grad(fn, [target])(pd, pt)[-1])
+            n = jnp.sqrt(dot(g, g))
+            cg.append(dot(g, grads['gp']) / (n * norm['gp'] + 1e-30))
+            cf.append(dot(g, grads['fisher']) / (n * norm['fisher'] + 1e-30))
+            diff = [x.astype(f32) - y.astype(f32) for x, y in zip(g, grads[ref])]
+            rel.append(dot(diff, diff) / (norm[ref] ** 2 + 1e-30))
+            acc = g if acc is None else [x + y for x, y in zip(acc, g)]
+          na = jnp.sqrt(dot(acc, acc))
+          pre = f'gradprobe/{head}_est_{est}'
+          metrics[f'{pre}_cos_gp'] = jnp.mean(jnp.stack(cg))
+          metrics[f'{pre}_cos_fisher'] = jnp.mean(jnp.stack(cf))
+          metrics[f'{pre}_relerr'] = jnp.mean(jnp.stack(rel))
+          metrics[f'{pre}_avgcos_gp'] = dot(acc, grads['gp']) / (na * norm['gp'] + 1e-30)
+          metrics[f'{pre}_avgcos_fisher'] = (
+              dot(acc, grads['fisher']) / (na * norm['fisher'] + 1e-30))
 
     # Grad norms
     if self.config.report_gradnorms:

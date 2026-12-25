@@ -71,7 +71,9 @@ DEFAULT_NOISE = dict(
 # Fisher-weighted Jacobian penalty: the small-perturbation limit of the KL
 # between neighboring posteriors (see RSSM._fisher_penalty). estimator='score'
 # uses the categorical score as the probe; 'weighted' uses Rademacher probes
-# scaled by 1/sqrt(p). weight_grad only affects 'weighted': True gives the
+# scaled by 1/sqrt(p); 'logit' uses bounded Rademacher probes on the logits
+# (exact gradient, low variance; see RSSM._fisher_energies). weight_grad affects
+# 'weighted' and 'logit': True gives the
 # exact gradient of the penalty, False stops the gradient through 1/sqrt(p).
 DEFAULT_FISHER = dict(
     prior_lam=0.0, post_lam=0.0, sample_frac=0.25, estimator='score',
@@ -187,10 +189,10 @@ class RSSM(nj.Module):
           'settings.')
     if typ == 'fisher':
       estimator = self._fisher.get('estimator', 'score')
-      if estimator not in ('score', 'weighted'):
+      if estimator not in ('score', 'weighted', 'logit'):
         raise ValueError(
-            f"Unknown fisher.estimator {estimator!r}; expected 'score' or "
-            "'weighted'.")
+            f"Unknown fisher.estimator {estimator!r}; expected 'score', "
+            "'weighted' or 'logit'.")
     if typ == 'sn':
       has_out = float(self._sn.get('coeff_out', 0.0)) > 0
       has_hidden = float(self._sn.get('coeff', 0.0)) > 0
@@ -932,6 +934,79 @@ class RSSM(nj.Module):
     cat = embodied.jax.outs.Categorical(logits, self.unimix)
     return jax.nn.log_softmax(cat.logits, axis=-1)
 
+  def _fisher_energies(self, estimator, logits_fn, primals, row_logp, rows,
+                       keys, num_probes, weight_grad, unroll):
+    """Per-probe estimates of tr F_i, [num_rows, num_probes, sample].
+
+    row_logp: log p after unimix of the selected rows, [rows, sample, cls],
+    computed from primals (not stop-gradiented). See _fisher_penalty for
+    'score' and 'weighted'. 'logit' probes the raw logits l (s = softmax(l),
+    p = (1 - u) s + u / C). With S = diag(s) - s s^T, dp/dl = (1 - u) S, so
+
+      tr F_i = (1 - u)^2 tr(J_l^T S diag(1/p) S J_l) = E_xi ||J_l^T w||^2,
+      w = (1 - u) S diag(p)^(-1/2) xi = (1 - u) (s * a - s (s . a)),
+      a = xi / sqrt(p), xi ~ Rademacher.
+
+    Since p >= (1 - u) s, every s_k / sqrt(p_k) <= sqrt(s_k / (1 - u)), so the
+    probe stays O(1) where 'weighted' reaches sqrt(C / u). w is a smooth
+    function of the parameters and keeps its gradient (weight_grad=True), so
+    the parameter gradient is exact and unbiased, like 'weighted'.
+    """
+    sample_size, classes_dim = row_logp.shape[1], row_logp.shape[2]
+    num_rows = row_logp.shape[0]
+    logp_fn = lambda *xs, f=logits_fn: self._log_probs(f(*xs))
+    if estimator == 'score':
+      def draw(k, lp):
+        y = jax.random.categorical(
+            k, sg(lp), axis=-1, shape=(num_probes, sample_size))
+        return jax.nn.one_hot(y, classes_dim, dtype=lp.dtype)
+      eps = jax.vmap(draw)(keys, row_logp)              # [rows, probes, s, c]
+      fn = logp_fn
+    elif estimator == 'weighted':
+      xi = jax.vmap(lambda k: jax.random.rademacher(
+          k, (num_probes, sample_size, classes_dim), dtype=row_logp.dtype))(keys)
+      weight = jnp.exp(-0.5 * row_logp)                 # 1 / sqrt(p)
+      if not weight_grad:
+        weight = sg(weight)
+      eps = xi * weight[:, None]                        # [rows, probes, s, c]
+      fn = lambda *xs, f=logp_fn: jnp.exp(f(*xs))
+    elif estimator == 'logit':
+      fn = lambda *xs, f=logits_fn: f32(f(*xs))
+      raw = jnp.moveaxis(fn(*primals)[:, :num_rows], 1, 0)  # [rows, s, c]
+      s = jax.nn.softmax(raw, -1)
+      xi = jax.vmap(lambda k: jax.random.rademacher(
+          k, (num_probes, sample_size, classes_dim), dtype=s.dtype))(keys)
+      a = xi * jnp.exp(-0.5 * row_logp)[:, None]        # xi / sqrt(p)
+      sb = s[:, None]
+      w = (1 - self.unimix) * (sb * a - sb * (sb * a).sum(-1, keepdims=True))
+      eps = w if weight_grad else sg(w)
+    else:
+      raise ValueError(estimator)
+    return self._row_energies(fn, primals, rows, eps, unroll=unroll)
+
+  def estimator_value(self, deter, tokens, head, estimator, key):
+    """One-probe training estimate of a penalty on fixed points, averaged over
+    points and all rows; for comparing estimator gradients (agent.report
+    report_estprobe). estimator: 'gp_hutch' (GP's Hutchinson probe on the
+    probabilities) or a fisher.estimator."""
+    if head == 'prior':
+      logits_fn, primals = self._prior, (deter,)
+    else:
+      logits_fn, primals = self._post_logits, (deter, tokens)
+    logp = self._log_probs(logits_fn(*primals))
+    num_rows = logp.shape[1]
+    rows = jnp.arange(num_rows)
+    keys = jax.random.split(key, num_rows)
+    if estimator == 'gp_hutch':
+      xi = jax.vmap(lambda k: jax.random.rademacher(
+          k, (1,) + logp.shape[:1] + logp.shape[2:], dtype=logp.dtype))(keys)
+      e = self._row_energies(lambda *xs: jnp.exp(self._log_probs(logits_fn(*xs))),
+                             primals, rows, xi)
+    else:
+      e = self._fisher_energies(estimator, logits_fn, primals,
+                                jnp.moveaxis(logp, 1, 0), rows, keys, 1, True, True)
+    return e.mean()
+
   def _fisher_penalty(self, deter, tokens, acts, reset, training):
     """Fisher-weighted Jacobian penalty on the categorical rows.
 
@@ -986,23 +1061,9 @@ class RSSM(nj.Module):
       keys = jax.random.split(key, num_rows)
       row_logp = jnp.moveaxis(logp[:, :num_rows], 1, 0)  # [rows, sample, cls]
 
-      if estimator == 'score':
-        def draw(k, lp):
-          y = jax.random.categorical(
-              k, sg(lp), axis=-1, shape=(num_probes, sample_size))
-          return jax.nn.one_hot(y, classes_dim, dtype=lp.dtype)
-        eps = jax.vmap(draw)(keys, row_logp)            # [rows, probes, s, c]
-        fn = logp_fn
-      else:
-        xi = jax.vmap(lambda k: jax.random.rademacher(
-            k, (num_probes, sample_size, classes_dim), dtype=logp.dtype))(keys)
-        weight = jnp.exp(-0.5 * row_logp)               # 1 / sqrt(p)
-        if not cfg['weight_grad']:
-          weight = sg(weight)
-        eps = xi * weight[:, None]                      # [rows, probes, s, c]
-        fn = lambda *xs, f=logp_fn: jnp.exp(f(*xs))
-
-      energies = self._row_energies(fn, primals, rows, eps, unroll=unroll)
+      energies = self._fisher_energies(
+          estimator, logits_fn, primals, row_logp, rows, keys, num_probes,
+          cfg['weight_grad'], unroll)
       per_row = energies.mean(axis=1)     # probe average
       per_sample = per_row.mean(axis=0)   # average over the selected rows
       losses[name] = self._scatter(per_sample, pts)
