@@ -127,6 +127,7 @@ defaults:
     report_gradprobe: 0
     report_estprobe: 0
     report_dump: 0
+    report_trace: False
     report_gradnorms: False
 
 size1m: &size1m

@@ -441,6 +441,21 @@ class Agent(embodied.jax.Agent):
         metrics[f'dump/pen_{kind}'] = self.dyn.penalty_value(
             sg(dd), sg(dt), 'post', kind)
 
+    # Full per-step trace (contact_sep.py): posterior and prior log-probs,
+    # deter and tokens at every (batch, time) point, with the observations
+    # they came from. Off by default.
+    if self.config.get('report_trace', False):
+      deter = entries[1]['deter']
+      metrics['trace/post_logp'] = self.dyn._log_probs(
+          self.dyn._post_logits(deter, outs['tokens'])).astype(f32)
+      metrics['trace/prior_logp'] = self.dyn._log_probs(
+          self.dyn._prior(deter)).astype(f32)
+      metrics['trace/deter'] = deter.astype(f32)
+      metrics['trace/tokens'] = outs['tokens'].reshape(
+          (B, T, -1)).astype(f32)
+      for k, v in obs.items():
+        metrics[f'trace/obs/{k}'] = v
+
     # Parameter-gradient agreement of the exact GP and Fisher penalties
     # (score_ckpts.py penalties --grads). Off by default; second order.
     gprobe = int(self.config.get('report_gradprobe', 0))
