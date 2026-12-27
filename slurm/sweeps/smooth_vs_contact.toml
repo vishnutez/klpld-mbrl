@@ -10,7 +10,7 @@
 name = "smooth_vs_contact"
 account = "prj-02-llm-reasoning-kalathil"
 qos = "standard"
-exclude = ["dgx001", "dgx009", "dgx053", "dgx063", "dgx087"]
+exclude = ["dgx001", "dgx009", "dgx053", "dgx063", "dgx067", "dgx076", "dgx086", "dgx087"]
 time = "12:00:00"      # ~1.9 h per 500k env steps on walker; margin for the penalty
 pack = 1
 cpus_per_run = 24
